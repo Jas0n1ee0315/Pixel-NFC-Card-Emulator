@@ -86,7 +86,10 @@ class WalletPassHook : IXposedHookLoadPackage {
     private var nfcDrawableResId: Int = 0
     private val dexKitInstalled = AtomicBoolean(false)
     private val loggedHomeTileClass = AtomicBoolean(false)
+    private val loggedGridTileClass = AtomicBoolean(false)
     private val drawableIconCtorCache = HashMap<Class<*>, Constructor<*>>()
+    @Volatile
+    private var iconBaseClassCache: Class<*>? = null
 
     private val prefs by lazy { XSharedPreferences(MODULE_PACKAGE, PREF_FILE) }
 
@@ -254,6 +257,14 @@ class WalletPassHook : IXposedHookLoadPackage {
                     if (cards.isEmpty()) return
 
                     val templateTile = origList.lastOrNull() ?: return
+                    if (loggedGridTileClass.compareAndSet(false, true)) {
+                        val fieldDesc = templateTile.javaClass.declaredFields
+                            .filterNot { Modifier.isStatic(it.modifiers) }
+                            .joinToString(", ") { "${it.name}:${it.type.simpleName}" }
+                        XposedBridge.log(
+                            "PixelNfcWalletHook: HomeGrid tile class=${templateTile.javaClass.name} fields=[$fieldDesc]"
+                        )
+                    }
                     val injected = cards.mapNotNull { card ->
                         cloneHomePassTile(
                             templateTile = templateTile,
@@ -547,10 +558,13 @@ class WalletPassHook : IXposedHookLoadPackage {
                 if (f.type.isPrimitive || f.type.isEnum || f.type == String::class.java) continue
                 if (f in textFields || f == onClickField) continue
 
-                val isLeadingLogo = idx < titleIdx
-                if (isLeadingLogo) {
+                val cachedBase = iconBaseClassCache
+                val isIconField = (idx < titleIdx) ||
+                    (cachedBase != null && cachedBase.isAssignableFrom(f.type))
+                if (isIconField) {
                     val nfcIcon = createNativeNfcIcon(apkPath, f.type, classLoader)
                     if (nfcIcon != null && f.type.isInstance(nfcIcon)) {
+                        iconBaseClassCache = f.type
                         runCatching { f.set(obj, nfcIcon) }
                     }
                     continue
