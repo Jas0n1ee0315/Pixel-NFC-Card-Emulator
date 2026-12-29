@@ -365,8 +365,9 @@ class WalletPassHook : IXposedHookLoadPackage {
             if (textFields.size >= 2) {
                 textFields[1].set(obj, ctor.newInstance(subtitle))
             }
-            if (textFields.size >= 3) {
-                textFields[2].set(obj, null)
+            // Clear any remaining Text fields (e.g. Uniopen points / balance / extra lines)
+            for (idx in 2 until textFields.size) {
+                textFields[idx].set(obj, null)
             }
             patchedAnyText = true
         }
@@ -406,6 +407,22 @@ class WalletPassHook : IXposedHookLoadPackage {
                 null
             }
             onClickField.set(obj, proxy)
+        }
+
+        // 3b. Strip template card's brand logo, custom tile color, and badges so it never looks like
+        // an existing loyalty card (e.g. Uniopen). Keep only primitives, Strings, Text wrappers, and onClick.
+        if (patchedAnyText && depth == 0) {
+            val keepFields = buildSet<Field> {
+                addAll(textFields)
+                addAll(stringFields)
+                if (onClickField != null) add(onClickField)
+            }
+            for (f in fields) {
+                if (f in keepFields) continue
+                if (f.type.isPrimitive) continue
+                // Clear nullable object slots (logo bfpf, custom tile color bbnh, badges bevy/bevv/bewa, boxed Integer)
+                runCatching { f.set(obj, null) }
+            }
         }
 
         // 4. If title/subtitle live inside a nested model field (e.g., tile.cardData), clone and patch it too
