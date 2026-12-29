@@ -64,7 +64,7 @@ class WalletPassHook : IXposedHookLoadPackage {
     private var downTime = 0L
     private var lastTriggerTime = 0L
 
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private var pendingCheckRunnable: Runnable? = null
 
     private val prefs by lazy { XSharedPreferences(MODULE_PACKAGE, PREF_FILE) }
