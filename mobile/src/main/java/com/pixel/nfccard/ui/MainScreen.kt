@@ -30,6 +30,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import android.content.Context
+import android.content.Intent
+import androidx.compose.material.icons.rounded.AccountBalanceWallet
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Apartment
 import androidx.compose.material.icons.rounded.Badge
@@ -49,8 +52,14 @@ import androidx.compose.material.icons.rounded.Train
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material.icons.rounded.Watch
 import androidx.compose.material.icons.rounded.Work
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.platform.LocalContext
+import com.pixel.nfccard.QuickSwitchActivity
+import com.pixel.nfccard.xposed.WalletPassHook
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -123,6 +132,7 @@ fun MainScreen(
 
     var showEditorSheet by remember { mutableStateOf(false) }
     var editingCard by remember { mutableStateOf<NfcCard?>(null) }
+    var showWalletDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         viewModel.snackbarEvents.collect { msg ->
@@ -148,6 +158,9 @@ fun MainScreen(
                     }
                 },
                 actions = {
+                    FilledTonalIconButton(onClick = { showWalletDialog = true }) {
+                        Icon(Icons.Rounded.AccountBalanceWallet, contentDescription = "Google 錢包整合設定")
+                    }
                     FilledTonalIconButton(
                         onClick = { viewModel.syncCardsToWatch() },
                         enabled = !state.isSyncingWatch
@@ -287,6 +300,99 @@ fun MainScreen(
             }
         )
     }
+
+    if (showWalletDialog) {
+        WalletHookSettingsDialog(onDismiss = { showWalletDialog = false })
+    }
+}
+
+@Composable
+private fun WalletHookSettingsDialog(onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val prefs = remember {
+        try {
+            @Suppress("DEPRECATION")
+            context.getSharedPreferences(WalletPassHook.PREF_FILE, Context.MODE_WORLD_READABLE)
+        } catch (_: SecurityException) {
+            context.getSharedPreferences(WalletPassHook.PREF_FILE, Context.MODE_PRIVATE)
+        }
+    }
+    var enabled by remember { mutableStateOf(prefs.getBoolean(WalletPassHook.KEY_ENABLED, true)) }
+    var keyword by remember {
+        mutableStateOf(
+            prefs.getString(WalletPassHook.KEY_TRIGGER_KEYWORD, WalletPassHook.DEFAULT_KEYWORD)
+                ?: WalletPassHook.DEFAULT_KEYWORD
+        )
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(28.dp),
+        icon = { Icon(Icons.Rounded.AccountBalanceWallet, contentDescription = null) },
+        title = { Text("Google 錢包門禁卡整合") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = "1. 在 Google 錢包新增一張「照片卡 / 一般票證」，名稱包含下方關鍵字（可用 ZetaCardNext 換成帥氣卡面）。\n" +
+                        "2. 在 LSPosed 啟用本模組，作用域勾選「Google 錢包」，並重啟 Google 錢包。\n" +
+                        "3. 在 Google 錢包點擊該卡片，即會直接疊出門禁卡快速切換視窗！",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("啟用 Google 錢包點擊攔截", style = MaterialTheme.typography.labelLarge)
+                    Switch(checked = enabled, onCheckedChange = { enabled = it })
+                }
+
+                OutlinedTextField(
+                    value = keyword,
+                    onValueChange = { keyword = it },
+                    label = { Text("觸發關鍵字（逗號分隔）") },
+                    placeholder = { Text("門禁卡, Access Pass") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                FilledTonalButton(
+                    onClick = {
+                        context.startActivity(Intent(context, QuickSwitchActivity::class.java))
+                    },
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("預覽快速切換彈窗")
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    prefs.edit()
+                        .putBoolean(WalletPassHook.KEY_ENABLED, enabled)
+                        .putString(
+                            WalletPassHook.KEY_TRIGGER_KEYWORD,
+                            keyword.trim().ifBlank { WalletPassHook.DEFAULT_KEYWORD }
+                        )
+                        .apply()
+                    onDismiss()
+                },
+                shape = RoundedCornerShape(18.dp)
+            ) {
+                Text("儲存")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        }
+    )
 }
 
 @Composable

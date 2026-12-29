@@ -21,6 +21,7 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "NFC-Card-Emulator"
+include(":xposed-stub")
 include(":shared")
 include(":mobile")
 include(":wear")
