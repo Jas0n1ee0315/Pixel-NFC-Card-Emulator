@@ -49,6 +49,9 @@ class WalletPassHook : IXposedHookLoadPackage {
         private const val MODULE_PACKAGE = "com.pixel.nfccard"
         private const val ACTION_QUICK_SWITCH = "com.pixel.nfccard.ACTION_QUICK_SWITCH"
         private const val ACTION_WALLET_ADD_CARD = "com.pixel.nfccard.ACTION_WALLET_ADD_CARD"
+        private const val CLASS_QUICK_SWITCH = "com.pixel.nfccard.QuickSwitchActivity"
+        private const val CLASS_WALLET_ADD_CARD = "com.pixel.nfccard.WalletStyleAddCardActivity"
+        private const val INJECTED_ADD_SUBTITLE = "感應實體門禁卡新增 · 支援手機與手錶同步"
 
         const val PREF_FILE = "wallet_hook_prefs"
         const val KEY_TRIGGER_KEYWORD = "trigger_keyword"
@@ -311,7 +314,7 @@ class WalletPassHook : IXposedHookLoadPackage {
             }
 
             val newTitle = stringTextCtor.newInstance("門禁卡")
-            val newSubtitle = stringTextCtor.newInstance("感應實體門禁卡新增 · 支援手機與手錶同步")
+            val newSubtitle = stringTextCtor.newInstance(INJECTED_ADD_SUBTITLE)
             val newOnClick = onClickField?.let { f ->
                 Proxy.newProxyInstance(classLoader, arrayOf(f.type)) { _, _, _ ->
                     val ctx = topActivityRef?.get() ?: appContext
@@ -414,8 +417,9 @@ class WalletPassHook : IXposedHookLoadPackage {
 
     private fun launchAction(context: Context, action: String, noAnim: Boolean) {
         runCatching {
+            val className = if (action == ACTION_WALLET_ADD_CARD) CLASS_WALLET_ADD_CARD else CLASS_QUICK_SWITCH
             val intent = Intent(action).apply {
-                setPackage(MODULE_PACKAGE)
+                setClassName(MODULE_PACKAGE, className)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 if (noAnim) addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)
             }
@@ -486,6 +490,10 @@ class WalletPassHook : IXposedHookLoadPackage {
             return true
         }
         if (isCardSized && node.isClickable && subtreeContainsKeyword(provider, node, keywords, 0)) {
+            // Do NOT intercept taps on our own injected "Add to Wallet" row — let its native onClick fire!
+            if (subtreeContainsKeyword(provider, node, listOf(INJECTED_ADD_SUBTITLE), 0)) {
+                return false
+            }
             return true
         }
 
