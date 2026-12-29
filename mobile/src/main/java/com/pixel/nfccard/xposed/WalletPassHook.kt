@@ -409,19 +409,29 @@ class WalletPassHook : IXposedHookLoadPackage {
             onClickField.set(obj, proxy)
         }
 
-        // 3b. Strip template card's brand logo, custom tile color, and badges so it never looks like
-        // an existing loyalty card (e.g. Uniopen). Keep only primitives, Strings, Text wrappers, and onClick.
-        if (patchedAnyText && depth == 0) {
-            val keepFields = buildSet<Field> {
-                addAll(textFields)
-                addAll(stringFields)
-                if (onClickField != null) add(onClickField)
-            }
-            for (f in fields) {
-                if (f in keepFields) continue
-                if (f.type.isPrimitive) continue
-                // Clear nullable object slots (logo bfpf, custom tile color bbnh, badges bevy/bevv/bewa, boxed Integer)
-                runCatching { f.set(obj, null) }
+        // 3b. Strip ONLY the template card's brand logo (field right before title) and custom tile color
+        // (nullable color wrapper / boxed Integer), NEVER touching enums or sealed state fields
+        // (which would cause NoWhenBranchMatchedException in Google Wallet's sort/render logic).
+        if (patchedAnyText && depth == 0 && textFields.isNotEmpty()) {
+            val titleIdx = fields.indexOf(textFields[0])
+            for ((idx, f) in fields.withIndex()) {
+                if (f.type.isPrimitive || f.type.isEnum || f.type == String::class.java) continue
+                if (f in textFields || f == onClickField) continue
+
+                val isLeadingLogo = idx < titleIdx
+                val isBoxedInt = f.type == java.lang.Integer::class.java
+                val isColorWrapper = runCatching {
+                    val subFields = f.type.declaredFields.filterNot { Modifier.isStatic(it.modifiers) }
+                    subFields.isNotEmpty() && subFields.all {
+                        it.type == Int::class.javaPrimitiveType ||
+                            it.type == Long::class.javaPrimitiveType ||
+                            it.type == java.lang.Integer::class.java
+                    }
+                }.getOrDefault(false)
+
+                if (isLeadingLogo || isBoxedInt || isColorWrapper) {
+                    runCatching { f.set(obj, null) }
+                }
             }
         }
 
