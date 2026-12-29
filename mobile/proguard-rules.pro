@@ -1,3 +1,4 @@
 -keep class com.pixel.nfccard.sync.PhoneWearListenerService { *; }
 -keep class com.pixel.nfccard.xposed.WalletPassHook { *; }
+-keep class org.luckypray.dexkit.** { *; }
 -dontwarn de.robv.android.xposed.**
