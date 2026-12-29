@@ -236,6 +236,17 @@ class WalletPassHook : IXposedHookLoadPackage {
         var listGetterMethod: Method? = null
         for (cData in candidateClasses) {
             val cls = runCatching { cData.getInstance(cl) }.getOrNull() ?: continue
+            if (View::class.java.isAssignableFrom(cls)) continue
+            if (cls.name.startsWith("android.") || cls.name.startsWith("androidx.") || cls.name.startsWith("com.google.android.flexbox")) {
+                continue
+            }
+            val hasBoxedIntSetter = cls.declaredMethods.any {
+                !Modifier.isStatic(it.modifiers) &&
+                    it.returnType == Void.TYPE &&
+                    it.parameterCount == 1 &&
+                    it.parameterTypes[0] == java.lang.Integer::class.java
+            }
+            if (!hasBoxedIntSetter) continue
             val m = cls.declaredMethods.firstOrNull {
                 !Modifier.isStatic(it.modifiers) &&
                     it.parameterCount == 0 &&
