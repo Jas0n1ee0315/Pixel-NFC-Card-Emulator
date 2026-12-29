@@ -83,9 +83,10 @@ class WalletPassHook : IXposedHookLoadPackage {
     @Volatile
     private var topActivityRef: WeakReference<Activity>? = null
     @Volatile
-    private var cachedCleanIcon: Any? = null
+    private var nfcDrawableResId: Int = 0
     private val dexKitInstalled = AtomicBoolean(false)
     private val loggedHomeTileClass = AtomicBoolean(false)
+    private val drawableIconCtorCache = HashMap<Class<*>, Constructor<*>>()
 
     private val prefs by lazy { XSharedPreferences(MODULE_PACKAGE, PREF_FILE) }
 
@@ -172,6 +173,16 @@ class WalletPassHook : IXposedHookLoadPackage {
 
     private fun installDexKitHooks(app: Application, lpparam: XC_LoadPackage.LoadPackageParam) {
         runCatching {
+            val res = app.resources
+            nfcDrawableResId = listOf(
+                "gs_contactless_vd_theme_24",
+                "quantum_gm_ic_contactless_vd_theme_24",
+                "default_nfc_icon",
+                "gs_key_vd_theme_24"
+            ).firstNotNullOfOrNull { name ->
+                res.getIdentifier(name, "drawable", WALLET_PACKAGE).takeIf { it != 0 }
+            } ?: 0
+
             System.loadLibrary("dexkit")
             val apkPath = lpparam.appInfo?.sourceDir ?: app.applicationInfo.sourceDir
             val cl = lpparam.classLoader
@@ -179,12 +190,89 @@ class WalletPassHook : IXposedHookLoadPackage {
 
             DexKitBridge.create(apkPath).use { bridge ->
                 installAddToWalletHook(app, bridge, cl, apkPath, stringTextCtorCache)
+                installHomeGridHook(app, bridge, cl, apkPath, stringTextCtorCache)
                 installHomePassTilesHook(app, bridge, cl, apkPath, stringTextCtorCache)
             }
         }.onFailure {
             XposedBridge.log("PixelNfcWalletHook: DexKit setup failed: ${it.message}")
             XposedBridge.log(it)
         }
+    }
+
+    /**
+     * Hooks Google Wallet's Home Screen 2-column pinned pass grid Composable (e.g. `Lusr;.b(List, ...)`),
+     * discovered dynamically via `R.string.view_more` ("顯示更多" / "Show more").
+     * Prepends our synced access card tiles directly into the 2-column Home Screen grid!
+     */
+    private fun installHomeGridHook(
+        app: Application,
+        bridge: DexKitBridge,
+        cl: ClassLoader,
+        apkPath: String,
+        stringTextCtorCache: MutableMap<Class<*>, Constructor<*>>
+    ) {
+        val viewMoreId = app.resources.getIdentifier("view_more", "string", WALLET_PACKAGE)
+        if (viewMoreId == 0) {
+            XposedBridge.log("PixelNfcWalletHook: Could not resolve R.string.view_more")
+            return
+        }
+
+        val candidates = bridge.findMethod {
+            matcher {
+                usingNumbers(viewMoreId)
+            }
+        }
+
+        var gridMethod: Method? = null
+        for (mData in candidates) {
+            val m = runCatching { mData.getMethodInstance(cl) }.getOrNull() ?: continue
+            if (m.parameterCount >= 2 && List::class.java.isAssignableFrom(m.parameterTypes[0])) {
+                gridMethod = m
+                break
+            }
+        }
+
+        if (gridMethod == null) {
+            XposedBridge.log("PixelNfcWalletHook: Could not locate Home 2-column grid Composable")
+            return
+        }
+
+        XposedBridge.log(
+            "PixelNfcWalletHook: Hooked Home 2-column grid ${gridMethod.declaringClass.name}.${gridMethod.name}(${gridMethod.parameterCount} args)"
+        )
+
+        XposedBridge.hookMethod(
+            gridMethod,
+            object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    if (!isHookEnabled()) return
+                    val origList = param.args.getOrNull(0) as? List<*> ?: return
+                    if (origList.isEmpty()) return
+                    if (origList.any { it != null && it.toString().contains(INJECTED_HOME_KEY_PREFIX) }) return
+
+                    val (cards, activeCardId) = loadSyncedCards()
+                    if (cards.isEmpty()) return
+
+                    val templateTile = origList.lastOrNull() ?: return
+                    val injected = cards.mapNotNull { card ->
+                        cloneHomePassTile(
+                            templateTile = templateTile,
+                            card = card,
+                            isActive = card.id == activeCardId,
+                            classLoader = cl,
+                            apkPath = apkPath,
+                            stringTextCtorCache = stringTextCtorCache
+                        )
+                    }
+                    if (injected.isEmpty()) return
+
+                    val merged = ArrayList<Any?>(origList.size + injected.size)
+                    merged.addAll(injected)
+                    merged.addAll(origList)
+                    param.args[0] = merged
+                }
+            }
+        )
     }
 
     /**
@@ -461,9 +549,9 @@ class WalletPassHook : IXposedHookLoadPackage {
 
                 val isLeadingLogo = idx < titleIdx
                 if (isLeadingLogo) {
-                    val cleanIcon = cachedCleanIcon
-                    if (cleanIcon != null && f.type.isInstance(cleanIcon)) {
-                        runCatching { f.set(obj, cleanIcon) }
+                    val nfcIcon = createNativeNfcIcon(apkPath, f.type, classLoader)
+                    if (nfcIcon != null && f.type.isInstance(nfcIcon)) {
+                        runCatching { f.set(obj, nfcIcon) }
                     }
                     continue
                 }
@@ -617,13 +705,16 @@ class WalletPassHook : IXposedHookLoadPackage {
             }
 
             val newRow = allocateClone(rowClass, templateRow)
-            // Cache the clean native Google Wallet icon (bfpf) from the Add-to-Wallet row for home tiles
+            // Replace the cloned row's icon with Google Wallet's native contactless NFC vector icon
             val iconField = fields.firstOrNull { f ->
                 !f.type.isPrimitive && !f.type.isEnum && !f.type.isInterface &&
                     f.type != String::class.java && f !in textFields && f.get(templateRow) != null
             }
-            if (iconField != null && cachedCleanIcon == null) {
-                cachedCleanIcon = iconField.get(templateRow)
+            if (iconField != null) {
+                val nfcIcon = createNativeNfcIcon(apkPath, iconField.type, classLoader)
+                if (nfcIcon != null && iconField.type.isInstance(nfcIcon)) {
+                    runCatching { iconField.set(newRow, nfcIcon) }
+                }
             }
             textFields[0].set(newRow, stringTextCtor.newInstance("門禁卡"))
             textFields[1].set(newRow, stringTextCtor.newInstance(INJECTED_ADD_SUBTITLE))
@@ -663,6 +754,54 @@ class WalletPassHook : IXposedHookLoadPackage {
             cur = cur.superclass
         }
         return instance
+    }
+
+    /**
+     * Dynamically finds Google Wallet's `@DrawableRes`-backed Icon subclass (e.g. `Lbfpe;(<init>(int))`
+     * extending `Lbfpf;`) via DexKit and instantiates it with Google Wallet's built-in contactless NFC icon.
+     */
+    private fun createNativeNfcIcon(
+        apkPath: String,
+        iconBaseClass: Class<*>,
+        classLoader: ClassLoader
+    ): Any? {
+        val resId = nfcDrawableResId
+        if (resId == 0) return null
+        val ctor = drawableIconCtorCache.getOrPut(iconBaseClass) {
+            findDrawableIconConstructor(apkPath, iconBaseClass, classLoader) ?: return null
+        }
+        return runCatching { ctor.newInstance(resId) }.getOrNull()
+    }
+
+    private fun findDrawableIconConstructor(
+        apkPath: String,
+        iconBaseClass: Class<*>,
+        classLoader: ClassLoader
+    ): Constructor<*>? {
+        return runCatching {
+            DexKitBridge.create(apkPath).use { bridge ->
+                val subs = bridge.findClass {
+                    matcher {
+                        superClass(iconBaseClass.name)
+                        fields {
+                            count(1)
+                            add { type("int") }
+                        }
+                    }
+                }
+                for (cData in subs) {
+                    val cls = runCatching { cData.getInstance(classLoader) }.getOrNull() ?: continue
+                    val ctor = runCatching {
+                        cls.getDeclaredConstructor(Int::class.javaPrimitiveType).apply { isAccessible = true }
+                    }.getOrNull()
+                    if (ctor != null) {
+                        XposedBridge.log("PixelNfcWalletHook: Found DrawableRes Icon wrapper ${cls.name}")
+                        return@use ctor
+                    }
+                }
+                null
+            }
+        }.getOrNull()
     }
 
     private fun findStringTextConstructor(
