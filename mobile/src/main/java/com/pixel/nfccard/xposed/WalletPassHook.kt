@@ -233,7 +233,7 @@ class WalletPassHook : IXposedHookLoadPackage {
             }
         }
 
-        var listGetterMethod: Method? = null
+        var homeGridVmClass: Class<*>? = null
         for (cData in candidateClasses) {
             val cls = runCatching { cData.getInstance(cl) }.getOrNull() ?: continue
             if (View::class.java.isAssignableFrom(cls)) continue
@@ -247,67 +247,121 @@ class WalletPassHook : IXposedHookLoadPackage {
                     it.parameterTypes[0] == java.lang.Integer::class.java
             }
             if (!hasBoxedIntSetter) continue
-            val m = cls.declaredMethods.firstOrNull {
-                !Modifier.isStatic(it.modifiers) &&
-                    it.parameterCount == 0 &&
-                    List::class.java.isAssignableFrom(it.returnType)
-            }
-            if (m != null) {
-                listGetterMethod = m
-                break
-            }
+            homeGridVmClass = cls
+            break
         }
 
-        if (listGetterMethod == null) {
+        if (homeGridVmClass == null) {
             XposedBridge.log("PixelNfcWalletHook: Could not locate Home 2-column pinned grid ViewModel")
             return
         }
 
-        XposedBridge.log(
-            "PixelNfcWalletHook: Hooked Home 2-column pinned grid ${listGetterMethod.declaringClass.name}.${listGetterMethod.name}() -> List"
-        )
+        fun injectIntoGridList(origList: List<*>): List<Any?>? {
+            if (origList.isEmpty()) return null
+            if (origList.any { it != null && it.toString().contains(INJECTED_HOME_KEY_PREFIX) }) return null
+            val (cards, activeCardId) = loadSyncedCards()
+            if (cards.isEmpty()) return null
 
-        XposedBridge.hookMethod(
-            listGetterMethod,
-            object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    if (!isHookEnabled()) return
-                    val origList = param.result as? List<*> ?: return
-                    if (origList.isEmpty()) return
-                    if (origList.any { it != null && it.toString().contains(INJECTED_HOME_KEY_PREFIX) }) return
-
-                    val (cards, activeCardId) = loadSyncedCards()
-                    if (cards.isEmpty()) return
-
-                    val templateWrapper = origList.lastOrNull() ?: return
-                    if (loggedGridTileClass.compareAndSet(false, true)) {
-                        val fieldDesc = templateWrapper.javaClass.declaredFields
-                            .filterNot { Modifier.isStatic(it.modifiers) }
-                            .joinToString(", ") { "${it.name}:${it.type.simpleName}" }
-                        XposedBridge.log(
-                            "PixelNfcWalletHook: HomeGrid wrapper class=${templateWrapper.javaClass.name} fields=[$fieldDesc]"
-                        )
-                    }
-
-                    val injected = cards.mapNotNull { card ->
-                        cloneHomePassTile(
-                            templateTile = templateWrapper,
-                            card = card,
-                            isActive = card.id == activeCardId,
-                            classLoader = cl,
-                            apkPath = apkPath,
-                            stringTextCtorCache = stringTextCtorCache
-                        )
-                    }
-                    if (injected.isEmpty()) return
-
-                    val merged = ArrayList<Any?>(origList.size + injected.size)
-                    merged.addAll(injected)
-                    merged.addAll(origList)
-                    param.result = merged
-                }
+            val templateWrapper = origList.lastOrNull() ?: return null
+            if (loggedGridTileClass.compareAndSet(false, true)) {
+                val fieldDesc = templateWrapper.javaClass.declaredFields
+                    .filterNot { Modifier.isStatic(it.modifiers) }
+                    .joinToString(", ") { "${it.name}:${it.type.simpleName}" }
+                XposedBridge.log(
+                    "PixelNfcWalletHook: HomeGrid item class=${templateWrapper.javaClass.name} fields=[$fieldDesc]"
+                )
             }
-        )
+
+            val injected = cards.mapNotNull { card ->
+                cloneHomePassTile(
+                    templateTile = templateWrapper,
+                    card = card,
+                    isActive = card.id == activeCardId,
+                    classLoader = cl,
+                    apkPath = apkPath,
+                    stringTextCtorCache = stringTextCtorCache
+                )
+            }
+            if (injected.isEmpty()) return null
+            val merged = ArrayList<Any?>(origList.size + injected.size)
+            merged.addAll(injected)
+            merged.addAll(origList)
+            XposedBridge.log("PixelNfcWalletHook: Injected ${injected.size} access card(s) into Home 2-column grid (total=${merged.size})")
+            return merged
+        }
+
+        // Hook 1: j(List) -> void (updates the pinned grid list)
+        val listSetter = homeGridVmClass.declaredMethods.firstOrNull {
+            !Modifier.isStatic(it.modifiers) &&
+                it.returnType == Void.TYPE &&
+                it.parameterCount == 1 &&
+                List::class.java.isAssignableFrom(it.parameterTypes[0])
+        }
+        if (listSetter != null) {
+            XposedBridge.log("PixelNfcWalletHook: Hooked Home grid setter ${homeGridVmClass.name}.${listSetter.name}(List)")
+            XposedBridge.hookMethod(
+                listSetter,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (!isHookEnabled()) return
+                        val origList = param.args.getOrNull(0) as? List<*> ?: return
+                        val merged = injectIntoGridList(origList) ?: return
+                        param.args[0] = merged
+                    }
+                }
+            )
+        }
+
+        // Hook 2: e() -> List
+        val listGetter = homeGridVmClass.declaredMethods.firstOrNull {
+            !Modifier.isStatic(it.modifiers) &&
+                it.parameterCount == 0 &&
+                List::class.java.isAssignableFrom(it.returnType)
+        }
+        if (listGetter != null) {
+            XposedBridge.log("PixelNfcWalletHook: Hooked Home grid getter ${homeGridVmClass.name}.${listGetter.name}() -> List")
+            XposedBridge.hookMethod(
+                listGetter,
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        if (!isHookEnabled()) return
+                        val origList = param.result as? List<*> ?: return
+                        val merged = injectIntoGridList(origList) ?: return
+                        param.result = merged
+                    }
+                }
+            )
+        }
+
+        // Hook 3: b() -> Luhi; (Home grid UI state object containing List field(s))
+        val stateGetter = homeGridVmClass.declaredMethods.firstOrNull { m ->
+            !Modifier.isStatic(m.modifiers) &&
+                m.parameterCount == 0 &&
+                !m.returnType.isPrimitive &&
+                !List::class.java.isAssignableFrom(m.returnType) &&
+                m.returnType.declaredFields.any { List::class.java.isAssignableFrom(it.type) && !Modifier.isStatic(it.modifiers) }
+        }
+        if (stateGetter != null) {
+            val stateListFields = stateGetter.returnType.declaredFields
+                .filter { List::class.java.isAssignableFrom(it.type) && !Modifier.isStatic(it.modifiers) }
+                .onEach { it.isAccessible = true }
+            XposedBridge.log("PixelNfcWalletHook: Hooked Home grid state ${homeGridVmClass.name}.${stateGetter.name}() -> ${stateGetter.returnType.name}")
+            XposedBridge.hookMethod(
+                stateGetter,
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        if (!isHookEnabled()) return
+                        val stateObj = param.result ?: return
+                        for (f in stateListFields) {
+                            val origList = runCatching { f.get(stateObj) as? List<*> }.getOrNull() ?: continue
+                            val merged = injectIntoGridList(origList) ?: continue
+                            f.set(stateObj, merged)
+                            break
+                        }
+                    }
+                }
+            )
+        }
     }
 
     /**
