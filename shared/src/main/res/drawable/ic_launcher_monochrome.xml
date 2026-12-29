@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Monochrome card outline + NFC waves for Android 13+ Pixel Themed Icons -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="3.6"
+        android:pathData="M32,37h44c3.31,0 6,2.69 6,6v22c0,3.31 -2.69,6 -6,6H32c-3.31,0 -6,-2.69 -6,-6V43c0,-3.31 2.69,-6 6,-6z" />
+
+    <path
+        android:fillColor="#FF000000"
+        android:pathData="M34.5,55.5h9.5c1.38,0 2.5,1.12 2.5,2.5v3.5c0,1.38 -1.12,2.5 -2.5,2.5h-9.5c-1.38,0 -2.5,-1.12 -2.5,-2.5V58c0,-1.38 1.12,-2.5 2.5,-2.5z" />
+
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round"
+        android:pathData="M61.5,56.8 A5.2,5.2 0 0,1 61.5,62.2" />
+
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round"
+        android:pathData="M65.8,54.2 A9.2,9.2 0 0,1 65.8,64.8" />
+
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round"
+        android:pathData="M70.1,51.6 A13.2,13.2 0 0,1 70.1,67.4" />
+</vector>

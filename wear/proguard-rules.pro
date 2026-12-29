@@ -1,0 +1,1 @@
+-keep class com.pixel.nfccard.wear.sync.WearSyncListenerService { *; }

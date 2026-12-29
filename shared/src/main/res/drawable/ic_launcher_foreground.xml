@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Access card body (centered inside 66x66 safe zone: x=26..82, y=34..74) -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M32,37h44c3.31,0 6,2.69 6,6v22c0,3.31 -2.69,6 -6,6H32c-3.31,0 -6,-2.69 -6,-6V43c0,-3.31 2.69,-6 6,-6z" />
+
+    <!-- Accent top stripe / subtle inner recess -->
+    <path
+        android:fillColor="#264338CA"
+        android:pathData="M26,45h56v5h-56z" />
+
+    <!-- Smart chip pill on lower-left -->
+    <path
+        android:fillColor="#FF4F46E5"
+        android:pathData="M34.5,56h10c1.38,0 2.5,1.12 2.5,2.5v4c0,1.38 -1.12,2.5 -2.5,2.5h-10c-1.38,0 -2.5,-1.12 -2.5,-2.5v-4c0,-1.38 1.12,-2.5 2.5,-2.5z" />
+
+    <!-- Contactless NFC wave arcs on lower-right -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FF1D4ED8"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round"
+        android:pathData="M61.5,57.8 A5.2,5.2 0 0,1 61.5,63.2" />
+
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FF1D4ED8"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round"
+        android:pathData="M65.8,55.2 A9.2,9.2 0 0,1 65.8,65.8" />
+
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FF1D4ED8"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round"
+        android:pathData="M70.1,52.6 A13.2,13.2 0 0,1 70.1,68.4" />
+</vector>
