@@ -52,6 +52,16 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".WalletStyleAddCardActivity"
+            android:exported="true"
+            android:launchMode="singleTop">
+            <intent-filter>
+                <action android:name="com.pixel.nfccard.ACTION_WALLET_ADD_CARD" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
         <service
             android:name=".sync.PhoneWearListenerService"
             android:exported="true">

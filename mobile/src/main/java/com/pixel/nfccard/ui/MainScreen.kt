@@ -59,6 +59,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.TextButton
 import androidx.compose.ui.platform.LocalContext
 import com.pixel.nfccard.QuickSwitchActivity
+import com.pixel.nfccard.WalletStyleAddCardActivity
 import com.pixel.nfccard.xposed.WalletPassHook
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -367,6 +368,16 @@ private fun WalletHookSettingsDialog(onDismiss: () -> Unit) {
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("預覽快速切換彈窗")
+                }
+
+                FilledTonalButton(
+                    onClick = {
+                        context.startActivity(Intent(context, WalletStyleAddCardActivity::class.java))
+                    },
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("預覽 Google 錢包風格「新增門禁卡」")
                 }
             }
         },
