@@ -80,6 +80,7 @@ import com.pixel.nfccard.shared.sync.WearSyncContract
 import com.pixel.nfccard.ui.theme.ExpressiveCardPalettes
 import com.pixel.nfccard.ui.theme.MonoUidStyle
 import com.pixel.nfccard.ui.theme.PixelNfcExpressiveTheme
+import com.pixel.nfccard.xposed.WalletHookPrefsSync
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -129,6 +130,7 @@ class WalletStyleAddCardActivity : ComponentActivity() {
                                 is EmulationResult.Failure -> Unit
                             }
                         }
+                        WalletHookPrefsSync.sync(this, updated, repo.activeCardId.value)
                         vibrateFeedback()
                     },
                     onDone = { finish() }

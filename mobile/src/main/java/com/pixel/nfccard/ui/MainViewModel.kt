@@ -9,6 +9,7 @@ import com.pixel.nfccard.shared.root.EmulationStatus
 import com.pixel.nfccard.shared.root.NfcEmulationEngine
 import com.pixel.nfccard.shared.storage.CardRepository
 import com.pixel.nfccard.shared.sync.WearSyncContract
+import com.pixel.nfccard.xposed.WalletHookPrefsSync
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -48,11 +49,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repo.cards.collect { list ->
                 _uiState.value = _uiState.value.copy(cards = list)
+                WalletHookPrefsSync.sync(getApplication(), list, repo.activeCardId.value)
             }
         }
         viewModelScope.launch {
             repo.activeCardId.collect { id ->
                 _uiState.value = _uiState.value.copy(activeCardId = id)
+                WalletHookPrefsSync.sync(getApplication(), repo.cards.value, id)
             }
         }
         refreshStatus()

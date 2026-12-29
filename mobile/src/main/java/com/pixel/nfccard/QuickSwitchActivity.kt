@@ -61,6 +61,7 @@ import com.pixel.nfccard.shared.storage.CardRepository
 import com.pixel.nfccard.ui.theme.ExpressiveCardPalettes
 import com.pixel.nfccard.ui.theme.MonoUidStyle
 import com.pixel.nfccard.ui.theme.PixelNfcExpressiveTheme
+import com.pixel.nfccard.xposed.WalletHookPrefsSync
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -76,14 +77,17 @@ class QuickSwitchActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         val repo = CardRepository(this)
+        val targetCardId = intent?.getStringExtra(EXTRA_TARGET_CARD_ID)
 
         setContent {
             PixelNfcExpressiveTheme {
                 QuickSwitchSheet(
                     cards = repo.cards.value,
                     initialActiveCardId = repo.activeCardId.value,
+                    autoSelectCardId = targetCardId,
                     onCardActivated = { cardId ->
                         repo.setActiveCardId(cardId)
+                        WalletHookPrefsSync.sync(this, repo.cards.value, cardId)
                         vibrateSuccess()
                     },
                     onDismiss = {
@@ -94,6 +98,10 @@ class QuickSwitchActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    companion object {
+        const val EXTRA_TARGET_CARD_ID = "target_card_id"
     }
 
     private fun vibrateSuccess() {
@@ -111,6 +119,7 @@ class QuickSwitchActivity : ComponentActivity() {
 private fun QuickSwitchSheet(
     cards: List<NfcCard>,
     initialActiveCardId: String?,
+    autoSelectCardId: String?,
     onCardActivated: (String?) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -129,6 +138,30 @@ private fun QuickSwitchSheet(
             activeId = cards.firstOrNull { it.uid.equals(status.activeUid, ignoreCase = true) }?.id
         } else {
             activeId = null
+        }
+
+        // If launched by tapping a specific access card tile on Google Wallet home screen,
+        // automatically activate that card if it's not already active!
+        if (!autoSelectCardId.isNullOrBlank()) {
+            val target = cards.firstOrNull { it.id == autoSelectCardId }
+            if (target != null && !(isMounted && activeId == target.id)) {
+                isBusy = true
+                statusText = "正在切換至「${target.name}」…"
+                when (val res = NfcEmulationEngine.activateCard(target)) {
+                    is EmulationResult.Success -> {
+                        activeId = target.id
+                        isMounted = true
+                        onCardActivated(target.id)
+                        statusText = "已切換：${target.name}（${target.uid}）"
+                        delay(450)
+                        onDismiss()
+                    }
+                    is EmulationResult.Failure -> {
+                        statusText = res.reason
+                        isBusy = false
+                    }
+                }
+            }
         }
     }
 

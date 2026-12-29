@@ -13,6 +13,8 @@ import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeProvider
 import android.widget.TextView
+import com.pixel.nfccard.QuickSwitchActivity
+import com.pixel.nfccard.shared.model.NfcCard
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XSharedPreferences
@@ -32,15 +34,18 @@ import kotlin.math.hypot
 /**
  * LSPosed hook for Google Wallet (`com.google.android.apps.walletnfcrel`).
  *
- * 1. Native "Add to Wallet" Compose list injection (via DexKit):
- *    Dynamically discovers the Add-to-Wallet UI state builder method from stable R.string IDs
- *    (`add_pass_from_image_with_receipt_subtitle` / `add_gift_card_subtitle`), hooks it,
- *    and appends a 100% native Google Wallet row item ("門禁卡") right into the LazyColumn list.
- *    Tapping it launches our Google-Wallet-styled WalletStyleAddCardActivity.
+ * 1. Native Home-Screen Access Card Tiles (via DexKit):
+ *    Dynamically discovers Google Wallet's home-screen pass list state class from
+ *    `R.string.archived_passes_button`, reads all access cards synced from our app,
+ *    and injects a native pass tile for each card directly into Google Wallet's home screen!
+ *    Tapping a tile launches QuickSwitchActivity to switch to that card in the background.
  *
- * 2. Home-screen pass tap interception:
- *    Tapping a card whose title matches the trigger keyword (default "門禁卡") cancels the tap
- *    and slides up our translucent M3E QuickSwitchActivity right on top of Google Wallet.
+ * 2. Native "Add to Wallet" Compose list injection (via DexKit):
+ *    Dynamically discovers the Add-to-Wallet UI state builder method from
+ *    `R.string.add_pass_from_image_with_receipt_subtitle` / `add_gift_card_subtitle`,
+ *    and appends a native "門禁卡" row that launches WalletStyleAddCardActivity.
+ *
+ * 3. Fallback pass tap interception for any manually created pass matching trigger keywords.
  */
 class WalletPassHook : IXposedHookLoadPackage {
 
@@ -52,10 +57,13 @@ class WalletPassHook : IXposedHookLoadPackage {
         private const val CLASS_QUICK_SWITCH = "com.pixel.nfccard.QuickSwitchActivity"
         private const val CLASS_WALLET_ADD_CARD = "com.pixel.nfccard.WalletStyleAddCardActivity"
         private const val INJECTED_ADD_SUBTITLE = "感應實體門禁卡新增 · 支援手機與手錶同步"
+        private const val INJECTED_HOME_KEY_PREFIX = "pixel_nfc_home_"
 
         const val PREF_FILE = "wallet_hook_prefs"
         const val KEY_TRIGGER_KEYWORD = "trigger_keyword"
         const val KEY_ENABLED = "hook_enabled"
+        const val KEY_CARDS_JSON = "cards_json"
+        const val KEY_ACTIVE_CARD_ID = "active_card_id"
         const val DEFAULT_KEYWORD = "門禁卡"
 
         private val getChildIdMethod by lazy {
@@ -75,6 +83,7 @@ class WalletPassHook : IXposedHookLoadPackage {
     @Volatile
     private var topActivityRef: WeakReference<Activity>? = null
     private val dexKitInstalled = AtomicBoolean(false)
+    private val loggedHomeTileClass = AtomicBoolean(false)
 
     private val prefs by lazy { XSharedPreferences(MODULE_PACKAGE, PREF_FILE) }
 
@@ -83,7 +92,6 @@ class WalletPassHook : IXposedHookLoadPackage {
 
         XposedBridge.log("PixelNfcWalletHook: Loaded into $WALLET_PACKAGE")
 
-        // Capture Application context & install DexKit native list injection once
         XposedHelpers.findAndHookMethod(
             Application::class.java,
             "onCreate",
@@ -92,13 +100,12 @@ class WalletPassHook : IXposedHookLoadPackage {
                     val app = param.thisObject as? Application ?: return
                     appContext = app
                     if (dexKitInstalled.compareAndSet(false, true)) {
-                        installDexKitAddToWalletHook(app, lpparam)
+                        installDexKitHooks(app, lpparam)
                     }
                 }
             }
         )
 
-        // Track top Activity for clean Activity launching
         XposedHelpers.findAndHookMethod(
             Activity::class.java,
             "onResume",
@@ -110,7 +117,7 @@ class WalletPassHook : IXposedHookLoadPackage {
             }
         )
 
-        // Intercept home-screen taps on custom "門禁卡" pass -> open translucent QuickSwitchActivity
+        // Fallback home-screen tap interceptor for manually created passes matching trigger keywords
         XposedHelpers.findAndHookMethod(
             Activity::class.java,
             "dispatchTouchEvent",
@@ -161,134 +168,360 @@ class WalletPassHook : IXposedHookLoadPackage {
         )
     }
 
-    /**
-     * Uses DexKit to dynamically discover Google Wallet's Add-to-Wallet Compose UI state builder
-     * and injects a native "門禁卡" row directly into its List<RowItem>.
-     */
-    private fun installDexKitAddToWalletHook(app: Application, lpparam: XC_LoadPackage.LoadPackageParam) {
+    private fun installDexKitHooks(app: Application, lpparam: XC_LoadPackage.LoadPackageParam) {
         runCatching {
-            val res = app.resources
-            val photoSubtitleId = res.getIdentifier(
-                "add_pass_from_image_with_receipt_subtitle", "string", WALLET_PACKAGE
-            ).takeIf { it != 0 } ?: res.getIdentifier(
-                "add_pass_from_image_subtitle", "string", WALLET_PACKAGE
-            )
-            val giftSubtitleId = res.getIdentifier(
-                "add_gift_card_subtitle", "string", WALLET_PACKAGE
-            )
-
-            if (photoSubtitleId == 0 && giftSubtitleId == 0) {
-                XposedBridge.log("PixelNfcWalletHook: Could not resolve Add-to-Wallet R.string IDs")
-                return
-            }
-
             System.loadLibrary("dexkit")
             val apkPath = lpparam.appInfo?.sourceDir ?: app.applicationInfo.sourceDir
+            val cl = lpparam.classLoader
+            val stringTextCtorCache = HashMap<Class<*>, Constructor<*>>()
+
             DexKitBridge.create(apkPath).use { bridge ->
-                // 1. Find the Add-to-Wallet state builder method (uses photoSubtitleId and returns a state class with a List field)
-                val candidateMethods = bridge.findMethod {
-                    matcher {
-                        if (photoSubtitleId != 0) {
-                            usingNumbers(photoSubtitleId)
-                        } else {
-                            usingNumbers(giftSubtitleId)
-                        }
-                    }
-                }
-
-                var builderMethod: Method? = null
-                var listField: Field? = null
-                val cl = lpparam.classLoader
-
-                for (mData in candidateMethods) {
-                    val m = runCatching { mData.getMethodInstance(cl) }.getOrNull() ?: continue
-                    val retType = m.returnType
-                    if (retType == Void.TYPE || retType.isPrimitive || retType == String::class.java) continue
-                    val lf = retType.declaredFields.firstOrNull {
-                        List::class.java.isAssignableFrom(it.type) && !Modifier.isStatic(it.modifiers)
-                    }
-                    if (lf != null) {
-                        builderMethod = m
-                        listField = lf
-                        break
-                    }
-                }
-
-                if (builderMethod == null || listField == null) {
-                    XposedBridge.log("PixelNfcWalletHook: DexKit could not find Add-to-Wallet builder method (candidates=${candidateMethods.size})")
-                    return
-                }
-
-                // 2. Also discover the String-backed Text wrapper subclass (e.g. Lbbou; extending Lbbov; with <init>(String))
-                //    We inspect the first row item's title field type lazily at hook time, or pre-index subclasses via DexKit.
-                val rowClassCache = HashMap<Class<*>, Constructor<*>>()
-                val bridgeApkPath = apkPath
-
-                XposedBridge.log(
-                    "PixelNfcWalletHook: Hooked Add-to-Wallet builder ${builderMethod.declaringClass.name}.${builderMethod.name} -> ${builderMethod.returnType.name}"
-                )
-
-                val targetListField = listField.apply { isAccessible = true }
-                XposedBridge.hookMethod(
-                    builderMethod,
-                    object : XC_MethodHook() {
-                        override fun afterHookedMethod(param: MethodHookParam) {
-                            if (!isHookEnabled()) return
-                            val stateObj = param.result ?: return
-                            val origList = runCatching { targetListField.get(stateObj) as? List<*> }.getOrNull()
-                            if (origList.isNullOrEmpty()) return
-
-                            val templateRow = origList.lastOrNull() ?: return
-                            val rowClass = templateRow.javaClass
-
-                            // Avoid double-injection if state is rebuilt with our item already present
-                            val alreadyInjected = origList.any { item ->
-                                item != null && item.toString().contains("門禁卡")
-                            }
-                            if (alreadyInjected) return
-
-                            val newRow = createNativeAccessCardRow(
-                                templateRow = templateRow,
-                                rowClass = rowClass,
-                                classLoader = cl,
-                                apkPath = bridgeApkPath,
-                                stringTextCtorCache = rowClassCache
-                            ) ?: return
-
-                            val merged = ArrayList<Any?>(origList.size + 1)
-                            merged.addAll(origList)
-                            merged.add(newRow)
-                            targetListField.set(stateObj, merged)
-                            XposedBridge.log("PixelNfcWalletHook: Injected native '門禁卡' row into Add-to-Wallet list (size=${merged.size})")
-                        }
-                    }
-                )
+                installAddToWalletHook(app, bridge, cl, apkPath, stringTextCtorCache)
+                installHomePassTilesHook(app, bridge, cl, apkPath, stringTextCtorCache)
             }
         }.onFailure {
-            XposedBridge.log("PixelNfcWalletHook: DexKit hook setup failed: ${it.message}")
+            XposedBridge.log("PixelNfcWalletHook: DexKit setup failed: ${it.message}")
             XposedBridge.log(it)
         }
     }
 
     /**
-     * Clones a native Google Wallet Add-to-Wallet row item (e.g. Lbfmp;) via reflection,
-     * replacing its Title, Subtitle, and onClick Function0 lambda while keeping Google Wallet's
-     * exact native icon style, spacing, divider, and Material 3 typography.
+     * Hooks Google Wallet's home-screen pass list state class (e.g. `Laaeg;`, discovered via
+     * `R.string.archived_passes_button`) and injects a native tile for every access card
+     * stored in our app.
      */
-    private fun createNativeAccessCardRow(
-        templateRow: Any,
-        rowClass: Class<*>,
+    private fun installHomePassTilesHook(
+        app: Application,
+        bridge: DexKitBridge,
+        cl: ClassLoader,
+        apkPath: String,
+        stringTextCtorCache: MutableMap<Class<*>, Constructor<*>>
+    ) {
+        val archivedBtnId = app.resources.getIdentifier("archived_passes_button", "string", WALLET_PACKAGE)
+        if (archivedBtnId == 0) {
+            XposedBridge.log("PixelNfcWalletHook: Could not resolve R.string.archived_passes_button")
+            return
+        }
+
+        val ctorsUsingArchived = bridge.findMethod {
+            matcher {
+                name("<init>")
+                usingNumbers(archivedBtnId)
+            }
+        }
+
+        var homeStateClass: Class<*>? = null
+        for (mData in ctorsUsingArchived) {
+            val cls = runCatching { mData.declaredClass?.getInstance(cl) }.getOrNull() ?: continue
+            val listFields = cls.declaredFields.filter {
+                List::class.java.isAssignableFrom(it.type) && !Modifier.isStatic(it.modifiers)
+            }
+            if (listFields.isNotEmpty()) {
+                homeStateClass = cls
+                break
+            }
+        }
+
+        if (homeStateClass == null) {
+            XposedBridge.log("PixelNfcWalletHook: Could not locate home-screen pass state class")
+            return
+        }
+
+        val primaryCtor = homeStateClass.declaredConstructors.maxByOrNull { it.parameterCount } ?: return
+        val listFields = homeStateClass.declaredFields
+            .filter { List::class.java.isAssignableFrom(it.type) && !Modifier.isStatic(it.modifiers) }
+            .onEach { it.isAccessible = true }
+
+        XposedBridge.log(
+            "PixelNfcWalletHook: Hooked Home pass state ${homeStateClass.name}.<init>(${primaryCtor.parameterCount} args), listFields=${listFields.map { it.name }}"
+        )
+
+        XposedBridge.hookMethod(
+            primaryCtor,
+            object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    if (!isHookEnabled()) return
+                    val stateObj = param.thisObject ?: return
+                    val (cards, activeCardId) = loadSyncedCards()
+                    if (cards.isEmpty()) return
+
+                    // Find the first non-empty pass tile List field on the home state object
+                    val targetField = listFields.firstOrNull { f ->
+                        val l = runCatching { f.get(stateObj) as? List<*> }.getOrNull()
+                        !l.isNullOrEmpty()
+                    } ?: return
+
+                    val origList = (targetField.get(stateObj) as? List<*>) ?: return
+                    if (origList.any { it != null && it.toString().contains(INJECTED_HOME_KEY_PREFIX) }) {
+                        return
+                    }
+
+                    val templateTile = origList.lastOrNull() ?: return
+                    if (loggedHomeTileClass.compareAndSet(false, true)) {
+                        val fieldDesc = templateTile.javaClass.declaredFields
+                            .filterNot { Modifier.isStatic(it.modifiers) }
+                            .joinToString(", ") { "${it.name}:${it.type.simpleName}" }
+                        XposedBridge.log(
+                            "PixelNfcWalletHook: Home tile class=${templateTile.javaClass.name} fields=[$fieldDesc]"
+                        )
+                    }
+
+                    val injected = cards.mapNotNull { card ->
+                        val isActive = card.id == activeCardId
+                        cloneHomePassTile(
+                            templateTile = templateTile,
+                            card = card,
+                            isActive = isActive,
+                            classLoader = cl,
+                            apkPath = apkPath,
+                            stringTextCtorCache = stringTextCtorCache
+                        )
+                    }
+                    if (injected.isEmpty()) return
+
+                    val merged = ArrayList<Any?>(origList.size + injected.size)
+                    merged.addAll(injected)
+                    merged.addAll(origList)
+                    targetField.set(stateObj, merged)
+                    XposedBridge.log("PixelNfcWalletHook: Injected ${injected.size} access card tile(s) into Wallet home screen")
+                }
+            }
+        )
+    }
+
+    private fun cloneHomePassTile(
+        templateTile: Any,
+        card: NfcCard,
+        isActive: Boolean,
         classLoader: ClassLoader,
         apkPath: String,
         stringTextCtorCache: MutableMap<Class<*>, Constructor<*>>
     ): Any? {
         return runCatching {
+            val tileClass = templateTile.javaClass
+            val newTile = allocateClone(tileClass, templateTile)
+            val titleStr = card.name
+            val subtitleStr = if (isActive) "● 模擬中 · ${card.uid}" else "門禁卡 · ${card.uid}"
+            val uniqueKey = "$INJECTED_HOME_KEY_PREFIX${card.id}"
+
+            val patchedDirect = patchTileObjectFields(
+                obj = newTile,
+                uniqueKey = uniqueKey,
+                title = titleStr,
+                subtitle = subtitleStr,
+                cardId = card.id,
+                classLoader = classLoader,
+                apkPath = apkPath,
+                stringTextCtorCache = stringTextCtorCache,
+                depth = 0
+            )
+            if (!patchedDirect) {
+                XposedBridge.log("PixelNfcWalletHook: Could not patch title/onClick on ${tileClass.name}")
+                return null
+            }
+            newTile
+        }.onFailure {
+            XposedBridge.log("PixelNfcWalletHook: Failed cloning home tile: ${it.message}")
+        }.getOrNull()
+    }
+
+    /**
+     * Recursively (up to depth 2) patches title/subtitle (`Lbbov;` or `String`), unique key `String`,
+     * and 0-arg `onClick` functional interface on a cloned Google Wallet tile object.
+     */
+    private fun patchTileObjectFields(
+        obj: Any,
+        uniqueKey: String,
+        title: String,
+        subtitle: String,
+        cardId: String,
+        classLoader: ClassLoader,
+        apkPath: String,
+        stringTextCtorCache: MutableMap<Class<*>, Constructor<*>>,
+        depth: Int
+    ): Boolean {
+        if (depth > 2) return false
+        val fields = obj.javaClass.declaredFields
+            .filterNot { Modifier.isStatic(it.modifiers) }
+            .onEach { it.isAccessible = true }
+
+        var patchedAnyText = false
+
+        // 1. Patch Text-wrapper fields (e.g. Lbbov; with method (Context) -> CharSequence)
+        val textFields = fields.filter { f ->
+            !f.type.isPrimitive && f.type != String::class.java &&
+                f.type.methods.any { m ->
+                    m.parameterCount == 1 &&
+                        m.parameterTypes[0] == Context::class.java &&
+                        CharSequence::class.java.isAssignableFrom(m.returnType)
+                }
+        }
+        if (textFields.isNotEmpty()) {
+            val ctor = stringTextCtorCache.getOrPut(textFields[0].type) {
+                findStringTextConstructor(apkPath, textFields[0].type, classLoader)
+                    ?: error("No String subclass for ${textFields[0].type.name}")
+            }
+            textFields[0].set(obj, ctor.newInstance(title))
+            if (textFields.size >= 2) {
+                textFields[1].set(obj, ctor.newInstance(subtitle))
+            }
+            if (textFields.size >= 3) {
+                textFields[2].set(obj, null)
+            }
+            patchedAnyText = true
+        }
+
+        // 2. Patch String fields (unique key if Text wrappers existed, or title/subtitle if plain Strings)
+        val stringFields = fields.filter { it.type == String::class.java }
+        if (stringFields.isNotEmpty()) {
+            if (patchedAnyText) {
+                // First non-empty String field is typically the pass/tile ID key
+                val idField = stringFields.firstOrNull { !(it.get(obj) as? String).isNullOrBlank() }
+                    ?: stringFields.first()
+                idField.set(obj, uniqueKey)
+            } else {
+                // Plain String-based tile model
+                stringFields[0].set(obj, uniqueKey)
+                if (stringFields.size >= 2) {
+                    stringFields[1].set(obj, title)
+                    patchedAnyText = true
+                }
+                if (stringFields.size >= 3) {
+                    stringFields[2].set(obj, subtitle)
+                }
+            }
+        }
+
+        // 3. Patch 0-arg onClick lambda interface (e.g. Lbxjv;)
+        val onClickField = fields.firstOrNull { f ->
+            f.type.isInterface &&
+                f.type.methods.count { it.parameterCount == 0 && !Modifier.isStatic(it.modifiers) } == 1
+        }
+        if (onClickField != null) {
+            val proxy = Proxy.newProxyInstance(classLoader, arrayOf(onClickField.type)) { _, _, _ ->
+                val ctx = topActivityRef?.get() ?: appContext
+                if (ctx != null) {
+                    launchAction(ctx, ACTION_QUICK_SWITCH, noAnim = true, targetCardId = cardId)
+                }
+                null
+            }
+            onClickField.set(obj, proxy)
+        }
+
+        // 4. If title/subtitle live inside a nested model field (e.g., tile.cardData), clone and patch it too
+        if (!patchedAnyText && depth < 2) {
+            for (f in fields) {
+                val sub = f.get(obj) ?: continue
+                val t = f.type
+                if (t.isPrimitive || t.isEnum || t.isInterface || t.name.startsWith("java.") || t.name.startsWith("android.")) {
+                    continue
+                }
+                val subClone = runCatching { allocateClone(sub.javaClass, sub) }.getOrNull() ?: continue
+                if (patchTileObjectFields(subClone, uniqueKey, title, subtitle, cardId, classLoader, apkPath, stringTextCtorCache, depth + 1)) {
+                    f.set(obj, subClone)
+                    patchedAnyText = true
+                    break
+                }
+            }
+        }
+
+        return patchedAnyText
+    }
+
+    private fun installAddToWalletHook(
+        app: Application,
+        bridge: DexKitBridge,
+        cl: ClassLoader,
+        apkPath: String,
+        stringTextCtorCache: MutableMap<Class<*>, Constructor<*>>
+    ) {
+        val res = app.resources
+        val photoSubtitleId = res.getIdentifier(
+            "add_pass_from_image_with_receipt_subtitle", "string", WALLET_PACKAGE
+        ).takeIf { it != 0 } ?: res.getIdentifier(
+            "add_pass_from_image_subtitle", "string", WALLET_PACKAGE
+        )
+        val giftSubtitleId = res.getIdentifier("add_gift_card_subtitle", "string", WALLET_PACKAGE)
+
+        if (photoSubtitleId == 0 && giftSubtitleId == 0) {
+            XposedBridge.log("PixelNfcWalletHook: Could not resolve Add-to-Wallet R.string IDs")
+            return
+        }
+
+        val candidateMethods = bridge.findMethod {
+            matcher {
+                if (photoSubtitleId != 0) usingNumbers(photoSubtitleId) else usingNumbers(giftSubtitleId)
+            }
+        }
+
+        var builderMethod: Method? = null
+        var listField: Field? = null
+        for (mData in candidateMethods) {
+            val m = runCatching { mData.getMethodInstance(cl) }.getOrNull() ?: continue
+            val retType = m.returnType
+            if (retType == Void.TYPE || retType.isPrimitive || retType == String::class.java) continue
+            val lf = retType.declaredFields.firstOrNull {
+                List::class.java.isAssignableFrom(it.type) && !Modifier.isStatic(it.modifiers)
+            }
+            if (lf != null) {
+                builderMethod = m
+                listField = lf
+                break
+            }
+        }
+
+        if (builderMethod == null || listField == null) {
+            XposedBridge.log("PixelNfcWalletHook: DexKit could not find Add-to-Wallet builder method")
+            return
+        }
+
+        XposedBridge.log(
+            "PixelNfcWalletHook: Hooked Add-to-Wallet builder ${builderMethod.declaringClass.name}.${builderMethod.name} -> ${builderMethod.returnType.name}"
+        )
+
+        val targetListField = listField.apply { isAccessible = true }
+        XposedBridge.hookMethod(
+            builderMethod,
+            object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    if (!isHookEnabled()) return
+                    val stateObj = param.result ?: return
+                    val origList = runCatching { targetListField.get(stateObj) as? List<*> }.getOrNull()
+                    if (origList.isNullOrEmpty()) return
+
+                    val templateRow = origList.lastOrNull() ?: return
+                    val alreadyInjected = origList.any { it != null && it.toString().contains("門禁卡") }
+                    if (alreadyInjected) return
+
+                    val newRow = createNativeAddAccessCardRow(
+                        templateRow = templateRow,
+                        classLoader = cl,
+                        apkPath = apkPath,
+                        stringTextCtorCache = stringTextCtorCache
+                    ) ?: return
+
+                    val merged = ArrayList<Any?>(origList.size + 1)
+                    merged.addAll(origList)
+                    merged.add(newRow)
+                    targetListField.set(stateObj, merged)
+                    XposedBridge.log("PixelNfcWalletHook: Injected native '門禁卡' row into Add-to-Wallet list (size=${merged.size})")
+                }
+            }
+        )
+    }
+
+    private fun createNativeAddAccessCardRow(
+        templateRow: Any,
+        classLoader: ClassLoader,
+        apkPath: String,
+        stringTextCtorCache: MutableMap<Class<*>, Constructor<*>>
+    ): Any? {
+        return runCatching {
+            val rowClass = templateRow.javaClass
             val fields = rowClass.declaredFields
                 .filterNot { Modifier.isStatic(it.modifiers) }
                 .onEach { it.isAccessible = true }
 
-            // Find the Text wrapper base class: appears as the first 2-3 fields (title, subtitle, trailing)
-            // Identified by having a method (Context) -> CharSequence
             val textFields = fields.filter { f ->
                 !f.type.isPrimitive && f.type != String::class.java &&
                     f.type.methods.any { m ->
@@ -297,60 +530,56 @@ class WalletPassHook : IXposedHookLoadPackage {
                             CharSequence::class.java.isAssignableFrom(m.returnType)
                     }
             }
-            if (textFields.size < 2) {
-                XposedBridge.log("PixelNfcWalletHook: Could not identify title/subtitle Text fields on ${rowClass.name}")
-                return null
+            if (textFields.size < 2) return null
+
+            val stringTextCtor = stringTextCtorCache.getOrPut(textFields[0].type) {
+                findStringTextConstructor(apkPath, textFields[0].type, classLoader)
+                    ?: error("No String subclass found for ${textFields[0].type.name}")
             }
 
-            val textBaseClass = textFields[0].type
-            val stringTextCtor = stringTextCtorCache.getOrPut(textBaseClass) {
-                findStringTextConstructor(apkPath, textBaseClass, classLoader)
-                    ?: error("No String subclass found for ${textBaseClass.name}")
-            }
-
-            // Find the onClick 0-arg functional interface field (e.g. Lbxjv; with 1 zero-arg method)
             val onClickField = fields.firstOrNull { f ->
                 f.type.isInterface && f.type.methods.count { it.parameterCount == 0 && !Modifier.isStatic(it.modifiers) } == 1
             }
 
-            val newTitle = stringTextCtor.newInstance("門禁卡")
-            val newSubtitle = stringTextCtor.newInstance(INJECTED_ADD_SUBTITLE)
-            val newOnClick = onClickField?.let { f ->
-                Proxy.newProxyInstance(classLoader, arrayOf(f.type)) { _, _, _ ->
+            val newRow = allocateClone(rowClass, templateRow)
+            textFields[0].set(newRow, stringTextCtor.newInstance("門禁卡"))
+            textFields[1].set(newRow, stringTextCtor.newInstance(INJECTED_ADD_SUBTITLE))
+            if (textFields.size >= 3) textFields[2].set(newRow, null)
+
+            if (onClickField != null) {
+                val proxy = Proxy.newProxyInstance(classLoader, arrayOf(onClickField.type)) { _, _, _ ->
                     val ctx = topActivityRef?.get() ?: appContext
                     if (ctx != null) {
                         launchAction(ctx, ACTION_WALLET_ADD_CARD, noAnim = false)
                     }
                     null
                 }
-            }
-
-            // Instantiate via the no-arg constructor or sun.misc.Unsafe / reflection copy of all fields
-            val newRow = try {
-                rowClass.getDeclaredConstructor().apply { isAccessible = true }.newInstance()
-            } catch (_: Throwable) {
-                // Fallback: allocateInstance via Unsafe
-                val unsafeClass = Class.forName("sun.misc.Unsafe")
-                val theUnsafe = unsafeClass.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
-                unsafeClass.getMethod("allocateInstance", Class::class.java).invoke(theUnsafe, rowClass)
-            }
-
-            for (f in fields) {
-                f.set(newRow, f.get(templateRow))
-            }
-            textFields[0].set(newRow, newTitle)
-            textFields[1].set(newRow, newSubtitle)
-            if (textFields.size >= 3) {
-                textFields[2].set(newRow, null)
-            }
-            if (onClickField != null && newOnClick != null) {
-                onClickField.set(newRow, newOnClick)
+                onClickField.set(newRow, proxy)
             }
             newRow
         }.onFailure {
-            XposedBridge.log("PixelNfcWalletHook: Failed to clone native row item: ${it.message}")
-            XposedBridge.log(it)
+            XposedBridge.log("PixelNfcWalletHook: Failed to clone native Add row: ${it.message}")
         }.getOrNull()
+    }
+
+    private fun allocateClone(clazz: Class<*>, source: Any): Any {
+        val instance = try {
+            clazz.getDeclaredConstructor().apply { isAccessible = true }.newInstance()
+        } catch (_: Throwable) {
+            val unsafeClass = Class.forName("sun.misc.Unsafe")
+            val theUnsafe = unsafeClass.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
+            unsafeClass.getMethod("allocateInstance", Class::class.java).invoke(theUnsafe, clazz)
+        }
+        var cur: Class<*>? = clazz
+        while (cur != null && cur != Any::class.java) {
+            for (f in cur.declaredFields) {
+                if (Modifier.isStatic(f.modifiers)) continue
+                f.isAccessible = true
+                f.set(instance, f.get(source))
+            }
+            cur = cur.superclass
+        }
+        return instance
     }
 
     private fun findStringTextConstructor(
@@ -380,6 +609,15 @@ class WalletPassHook : IXposedHookLoadPackage {
             }
             null
         }
+    }
+
+    private fun loadSyncedCards(): Pair<List<NfcCard>, String?> {
+        runCatching { prefs.reload() }
+        val json = runCatching { prefs.getString(KEY_CARDS_JSON, "") }.getOrDefault("").orEmpty()
+        val activeId = runCatching { prefs.getString(KEY_ACTIVE_CARD_ID, "") }.getOrDefault("").orEmpty()
+            .ifBlank { null }
+        val cards = runCatching { NfcCard.listFromJson(json) }.getOrDefault(emptyList())
+        return cards to activeId
     }
 
     private fun getChildNode(
@@ -415,13 +653,21 @@ class WalletPassHook : IXposedHookLoadPackage {
         return list.ifEmpty { listOf(DEFAULT_KEYWORD) }
     }
 
-    private fun launchAction(context: Context, action: String, noAnim: Boolean) {
+    private fun launchAction(
+        context: Context,
+        action: String,
+        noAnim: Boolean,
+        targetCardId: String? = null
+    ) {
         runCatching {
             val className = if (action == ACTION_WALLET_ADD_CARD) CLASS_WALLET_ADD_CARD else CLASS_QUICK_SWITCH
             val intent = Intent(action).apply {
                 setClassName(MODULE_PACKAGE, className)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 if (noAnim) addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                if (!targetCardId.isNullOrBlank()) {
+                    putExtra(QuickSwitchActivity.EXTRA_TARGET_CARD_ID, targetCardId)
+                }
             }
             context.startActivity(intent)
         }.onFailure {
@@ -490,8 +736,7 @@ class WalletPassHook : IXposedHookLoadPackage {
             return true
         }
         if (isCardSized && node.isClickable && subtreeContainsKeyword(provider, node, keywords, 0)) {
-            // Do NOT intercept taps on our own injected "Add to Wallet" row — let its native onClick fire!
-            if (subtreeContainsKeyword(provider, node, listOf(INJECTED_ADD_SUBTITLE), 0)) {
+            if (subtreeContainsKeyword(provider, node, listOf(INJECTED_ADD_SUBTITLE, "● 模擬中"), 0)) {
                 return false
             }
             return true
