@@ -82,6 +82,8 @@ class WalletPassHook : IXposedHookLoadPackage {
     private var appContext: Context? = null
     @Volatile
     private var topActivityRef: WeakReference<Activity>? = null
+    @Volatile
+    private var cachedCleanIcon: Any? = null
     private val dexKitInstalled = AtomicBoolean(false)
     private val loggedHomeTileClass = AtomicBoolean(false)
 
@@ -419,6 +421,13 @@ class WalletPassHook : IXposedHookLoadPackage {
                 if (f in textFields || f == onClickField) continue
 
                 val isLeadingLogo = idx < titleIdx
+                if (isLeadingLogo) {
+                    val cleanIcon = cachedCleanIcon
+                    if (cleanIcon != null && f.type.isInstance(cleanIcon)) {
+                        runCatching { f.set(obj, cleanIcon) }
+                    }
+                    continue
+                }
                 val isBoxedInt = f.type == java.lang.Integer::class.java
                 val isColorWrapper = runCatching {
                     val subFields = f.type.declaredFields.filterNot { Modifier.isStatic(it.modifiers) }
@@ -429,7 +438,7 @@ class WalletPassHook : IXposedHookLoadPackage {
                     }
                 }.getOrDefault(false)
 
-                if (isLeadingLogo || isBoxedInt || isColorWrapper) {
+                if (isBoxedInt || isColorWrapper) {
                     runCatching { f.set(obj, null) }
                 }
             }
@@ -569,6 +578,14 @@ class WalletPassHook : IXposedHookLoadPackage {
             }
 
             val newRow = allocateClone(rowClass, templateRow)
+            // Cache the clean native Google Wallet icon (bfpf) from the Add-to-Wallet row for home tiles
+            val iconField = fields.firstOrNull { f ->
+                !f.type.isPrimitive && !f.type.isEnum && !f.type.isInterface &&
+                    f.type != String::class.java && f !in textFields && f.get(templateRow) != null
+            }
+            if (iconField != null && cachedCleanIcon == null) {
+                cachedCleanIcon = iconField.get(templateRow)
+            }
             textFields[0].set(newRow, stringTextCtor.newInstance("門禁卡"))
             textFields[1].set(newRow, stringTextCtor.newInstance(INJECTED_ADD_SUBTITLE))
             if (textFields.size >= 3) textFields[2].set(newRow, null)
