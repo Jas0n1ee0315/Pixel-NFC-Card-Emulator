@@ -55,8 +55,25 @@ class WalletPassHook : IXposedHookLoadPackage {
         const val KEY_ENABLED = "hook_enabled"
         const val DEFAULT_KEYWORD = "門禁卡"
 
-        private val ADD_SCREEN_HEADERS = listOf("新增至 Google 錢包", "新增至錢包", "Add to Wallet")
-        private val ADD_SCREEN_ITEMS = listOf("付款卡", "交通卡", "會員卡", "Payment card", "Transit pass", "Loyalty")
+        private val ADD_SCREEN_SIGNATURES = listOf(
+            "信用卡或簽帳金融卡",
+            "會員卡",
+            "禮物卡",
+            "身分證件和個人資訊",
+            "瞭解如何在錢包中新增項目",
+            "付款卡",
+            "交通卡",
+            "Payment card",
+            "Loyalty",
+            "Gift card",
+            "Transit pass"
+        )
+
+        private val getChildIdMethod by lazy {
+            runCatching {
+                AccessibilityNodeInfo::class.java.getMethod("getChildId", Int::class.javaPrimitiveType)
+            }.getOrNull()
+        }
     }
 
     private var downX = 0f
@@ -288,11 +305,29 @@ class WalletPassHook : IXposedHookLoadPackage {
 
     private fun detectAddToWalletScreen(root: View): Boolean {
         val texts = mutableListOf<String>()
-        collectVisibleTexts(root, texts, limit = 80)
+        collectVisibleTexts(root, texts, limit = 120)
         if (texts.isEmpty()) return false
-        val hasHeader = texts.any { t -> ADD_SCREEN_HEADERS.any { h -> t.contains(h, ignoreCase = true) } }
-        val hasItems = texts.count { t -> ADD_SCREEN_ITEMS.any { item -> t.contains(item, ignoreCase = true) } } >= 2
-        return hasHeader && hasItems
+        val matchedCount = ADD_SCREEN_SIGNATURES.count { sig ->
+            texts.any { t -> t.contains(sig, ignoreCase = true) }
+        }
+        return matchedCount >= 2
+    }
+
+    private fun getChildNode(
+        provider: AccessibilityNodeProvider,
+        parent: AccessibilityNodeInfo,
+        index: Int
+    ): AccessibilityNodeInfo? {
+        val method = getChildIdMethod
+        if (method != null) {
+            val packedId = runCatching { method.invoke(parent, index) as? Long }.getOrNull()
+            if (packedId != null) {
+                val virtualId = (packedId shr 32).toInt()
+                val child = runCatching { provider.createAccessibilityNodeInfo(virtualId) }.getOrNull()
+                if (child != null) return child
+            }
+        }
+        return runCatching { parent.getChild(index) }.getOrNull()
     }
 
     private fun collectVisibleTexts(view: View, out: MutableList<String>, limit: Int) {
@@ -304,7 +339,7 @@ class WalletPassHook : IXposedHookLoadPackage {
                 provider.createAccessibilityNodeInfo(AccessibilityNodeProvider.HOST_VIEW_ID)
             }.getOrNull()
             if (host != null) {
-                collectA11yTexts(host, out, limit, 0)
+                collectA11yTexts(provider, host, out, limit, 0)
             }
         }
 
@@ -324,6 +359,7 @@ class WalletPassHook : IXposedHookLoadPackage {
     }
 
     private fun collectA11yTexts(
+        provider: AccessibilityNodeProvider,
         node: AccessibilityNodeInfo,
         out: MutableList<String>,
         limit: Int,
@@ -334,8 +370,8 @@ class WalletPassHook : IXposedHookLoadPackage {
         if (!node.contentDescription.isNullOrBlank()) out.add(node.contentDescription.toString())
         for (i in 0 until node.childCount) {
             if (out.size >= limit) return
-            val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
-            collectA11yTexts(child, out, limit, depth + 1)
+            val child = getChildNode(provider, node, i) ?: continue
+            collectA11yTexts(provider, child, out, limit, depth + 1)
         }
     }
 
@@ -390,7 +426,7 @@ class WalletPassHook : IXposedHookLoadPackage {
                     provider.createAccessibilityNodeInfo(AccessibilityNodeProvider.HOST_VIEW_ID)
                 }.getOrNull()
                 if (hostNode != null) {
-                    if (searchA11yTree(hostNode, x, y, maxCardHeight, keywords, 0)) return true
+                    if (searchA11yTree(provider, hostNode, x, y, maxCardHeight, keywords, 0)) return true
                 }
             }
 
@@ -411,6 +447,7 @@ class WalletPassHook : IXposedHookLoadPackage {
     }
 
     private fun searchA11yTree(
+        provider: AccessibilityNodeProvider,
         node: AccessibilityNodeInfo,
         x: Int,
         y: Int,
@@ -427,18 +464,19 @@ class WalletPassHook : IXposedHookLoadPackage {
         if (isCardSized && (matchesText(node.text, keywords) || matchesText(node.contentDescription, keywords))) {
             return true
         }
-        if (isCardSized && node.isClickable && subtreeContainsKeyword(node, keywords, 0)) {
+        if (isCardSized && node.isClickable && subtreeContainsKeyword(provider, node, keywords, 0)) {
             return true
         }
 
         for (i in 0 until node.childCount) {
-            val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
-            if (searchA11yTree(child, x, y, maxCardHeight, keywords, depth + 1)) return true
+            val child = getChildNode(provider, node, i) ?: continue
+            if (searchA11yTree(provider, child, x, y, maxCardHeight, keywords, depth + 1)) return true
         }
         return false
     }
 
     private fun subtreeContainsKeyword(
+        provider: AccessibilityNodeProvider,
         node: AccessibilityNodeInfo,
         keywords: List<String>,
         depth: Int
@@ -446,8 +484,8 @@ class WalletPassHook : IXposedHookLoadPackage {
         if (depth > 8) return false
         if (matchesText(node.text, keywords) || matchesText(node.contentDescription, keywords)) return true
         for (i in 0 until node.childCount) {
-            val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
-            if (subtreeContainsKeyword(child, keywords, depth + 1)) return true
+            val child = getChildNode(provider, node, i) ?: continue
+            if (subtreeContainsKeyword(provider, child, keywords, depth + 1)) return true
         }
         return false
     }
