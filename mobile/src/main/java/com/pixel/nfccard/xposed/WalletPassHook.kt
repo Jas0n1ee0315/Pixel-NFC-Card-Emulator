@@ -193,7 +193,7 @@ class WalletPassHook : IXposedHookLoadPackage {
 
             DexKitBridge.create(apkPath).use { bridge ->
                 installAddToWalletHook(app, bridge, cl, apkPath, stringTextCtorCache)
-                installHomeGridHook(app, bridge, cl, apkPath, stringTextCtorCache)
+                installRealHomePinnedGridHook(bridge, cl, apkPath, stringTextCtorCache)
                 installHomePassTilesHook(app, bridge, cl, apkPath, stringTextCtorCache)
             }
         }.onFailure {
@@ -203,71 +203,84 @@ class WalletPassHook : IXposedHookLoadPackage {
     }
 
     /**
-     * Hooks Google Wallet's Home Screen 2-column pinned pass grid Composable (e.g. `Lusr;.b(List, ...)`),
-     * discovered dynamically via `R.string.view_more` ("顯示更多" / "Show more").
-     * Prepends our synced access card tiles directly into the 2-column Home Screen grid!
+     * Hooks Google Wallet's Home Screen 2-column pinned pass grid ViewModel (e.g. `Luhv;.e() -> List<Luhx>`),
+     * discovered dynamically via its unique signature: a ViewModel class containing drag-reorder
+     * `(int, int) -> void`, `() -> List`, and `(List) -> void`.
+     * Prepends our synced access cards directly onto the main Home Screen 2-column grid!
      */
-    private fun installHomeGridHook(
-        app: Application,
+    private fun installRealHomePinnedGridHook(
         bridge: DexKitBridge,
         cl: ClassLoader,
         apkPath: String,
         stringTextCtorCache: MutableMap<Class<*>, Constructor<*>>
     ) {
-        val viewMoreId = app.resources.getIdentifier("view_more", "string", WALLET_PACKAGE)
-        if (viewMoreId == 0) {
-            XposedBridge.log("PixelNfcWalletHook: Could not resolve R.string.view_more")
-            return
-        }
-
-        val candidates = bridge.findMethod {
+        val candidateClasses = bridge.findClass {
             matcher {
-                usingNumbers(viewMoreId)
+                methods {
+                    add {
+                        returnType("void")
+                        paramTypes("int", "int")
+                    }
+                    add {
+                        returnType(List::class.java.name)
+                        paramCount(0)
+                    }
+                    add {
+                        returnType("void")
+                        paramTypes(List::class.java.name)
+                    }
+                }
             }
         }
 
-        var gridMethod: Method? = null
-        for (mData in candidates) {
-            val m = runCatching { mData.getMethodInstance(cl) }.getOrNull() ?: continue
-            if (m.parameterCount >= 2 && List::class.java.isAssignableFrom(m.parameterTypes[0])) {
-                gridMethod = m
+        var listGetterMethod: Method? = null
+        for (cData in candidateClasses) {
+            val cls = runCatching { cData.getInstance(cl) }.getOrNull() ?: continue
+            val m = cls.declaredMethods.firstOrNull {
+                !Modifier.isStatic(it.modifiers) &&
+                    it.parameterCount == 0 &&
+                    List::class.java.isAssignableFrom(it.returnType)
+            }
+            if (m != null) {
+                listGetterMethod = m
                 break
             }
         }
 
-        if (gridMethod == null) {
-            XposedBridge.log("PixelNfcWalletHook: Could not locate Home 2-column grid Composable")
+        if (listGetterMethod == null) {
+            XposedBridge.log("PixelNfcWalletHook: Could not locate Home 2-column pinned grid ViewModel")
             return
         }
 
         XposedBridge.log(
-            "PixelNfcWalletHook: Hooked Home 2-column grid ${gridMethod.declaringClass.name}.${gridMethod.name}(${gridMethod.parameterCount} args)"
+            "PixelNfcWalletHook: Hooked Home 2-column pinned grid ${listGetterMethod.declaringClass.name}.${listGetterMethod.name}() -> List"
         )
 
         XposedBridge.hookMethod(
-            gridMethod,
+            listGetterMethod,
             object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
+                override fun afterHookedMethod(param: MethodHookParam) {
                     if (!isHookEnabled()) return
-                    val origList = param.args.getOrNull(0) as? List<*> ?: return
+                    val origList = param.result as? List<*> ?: return
                     if (origList.isEmpty()) return
                     if (origList.any { it != null && it.toString().contains(INJECTED_HOME_KEY_PREFIX) }) return
 
                     val (cards, activeCardId) = loadSyncedCards()
                     if (cards.isEmpty()) return
 
-                    val templateTile = origList.lastOrNull() ?: return
+                    val templateWrapper = origList.lastOrNull() ?: return
                     if (loggedGridTileClass.compareAndSet(false, true)) {
-                        val fieldDesc = templateTile.javaClass.declaredFields
+                        val fieldDesc = templateWrapper.javaClass.declaredFields
                             .filterNot { Modifier.isStatic(it.modifiers) }
                             .joinToString(", ") { "${it.name}:${it.type.simpleName}" }
                         XposedBridge.log(
-                            "PixelNfcWalletHook: HomeGrid tile class=${templateTile.javaClass.name} fields=[$fieldDesc]"
+                            "PixelNfcWalletHook: HomeGrid wrapper class=${templateWrapper.javaClass.name} fields=[$fieldDesc]"
                         )
                     }
+
                     val injected = cards.mapNotNull { card ->
                         cloneHomePassTile(
-                            templateTile = templateTile,
+                            templateTile = templateWrapper,
                             card = card,
                             isActive = card.id == activeCardId,
                             classLoader = cl,
@@ -280,7 +293,7 @@ class WalletPassHook : IXposedHookLoadPackage {
                     val merged = ArrayList<Any?>(origList.size + injected.size)
                     merged.addAll(injected)
                     merged.addAll(origList)
-                    param.args[0] = merged
+                    param.result = merged
                 }
             }
         )
@@ -471,7 +484,7 @@ class WalletPassHook : IXposedHookLoadPackage {
             // Check if a nested main-title wrapper exists (e.g. `d: bevy` in Google Wallet `bevo`,
             // which holds a `bbov` field for the large bold card title while `c: bbov` is the small eyebrow!)
             var patchedNestedMainTitle = false
-            if (depth == 0) {
+            run {
                 val titleIdx = fields.indexOf(textFields[0])
                 val subIdx = if (textFields.size >= 2) fields.indexOf(textFields[1]) else -1
                 for ((idx, f) in fields.withIndex()) {
@@ -549,10 +562,9 @@ class WalletPassHook : IXposedHookLoadPackage {
             onClickField.set(obj, proxy)
         }
 
-        // 3b. Strip ONLY the template card's brand logo (field right before title) and custom tile color
-        // (nullable color wrapper / boxed Integer), NEVER touching enums or sealed state fields
-        // (which would cause NoWhenBranchMatchedException in Google Wallet's sort/render logic).
-        if (patchedAnyText && depth == 0 && textFields.isNotEmpty()) {
+        // 3b. Replace brand logo with Google Wallet's native contactless NFC icon, clear custom tile color,
+        // and neutralize nested star-button callbacks (works at depth 0 for `bevo` and depth 1 for `Luhx.bevo`).
+        if (patchedAnyText && textFields.isNotEmpty()) {
             val titleIdx = fields.indexOf(textFields[0])
             for ((idx, f) in fields.withIndex()) {
                 if (f.type.isPrimitive || f.type.isEnum || f.type == String::class.java) continue
@@ -581,6 +593,17 @@ class WalletPassHook : IXposedHookLoadPackage {
 
                 if (isBoxedInt || isColorWrapper) {
                     runCatching { f.set(obj, null) }
+                    continue
+                }
+
+                // Neutralize any nested Star / Favorite button callback (e.g. `j: bewa -> bevz -> bfqu`)
+                // so tapping the star icon on our injected card NEVER toggles the cloned loyalty card!
+                val subVal = f.get(obj)
+                if (subVal != null) {
+                    val neutralized = neutralizeNestedCallbacks(subVal, classLoader, depth = 0)
+                    if (neutralized != null) {
+                        runCatching { f.set(obj, neutralized) }
+                    }
                 }
             }
         }
@@ -748,6 +771,41 @@ class WalletPassHook : IXposedHookLoadPackage {
         }.onFailure {
             XposedBridge.log("PixelNfcWalletHook: Failed to clone native Add row: ${it.message}")
         }.getOrNull()
+    }
+
+    /**
+     * Clones a nested action/star-button object (e.g. `bevz -> bfqu`) and replaces any 0-arg or 1-arg
+     * functional callback interfaces inside it with a no-op Proxy so tapping the star on our injected
+     * card never mutates the template loyalty card.
+     */
+    private fun neutralizeNestedCallbacks(obj: Any, classLoader: ClassLoader, depth: Int): Any? {
+        if (depth > 2) return null
+        val cls = obj.javaClass
+        if (cls.isPrimitive || cls.isEnum || cls.isInterface || cls.name.startsWith("java.") || cls.name.startsWith("android.")) {
+            return null
+        }
+        val fields = cls.declaredFields.filterNot { Modifier.isStatic(it.modifiers) }
+        var changed = false
+        val clone by lazy { allocateClone(cls, obj) }
+
+        for (f in fields) {
+            f.isAccessible = true
+            val v = f.get(obj) ?: continue
+            val isCallbackInterface = f.type.isInterface &&
+                f.type.methods.count { !Modifier.isStatic(it.modifiers) && it.parameterCount <= 1 } == 1
+            if (isCallbackInterface) {
+                val noOp = Proxy.newProxyInstance(classLoader, arrayOf(f.type)) { _, _, _ -> null }
+                f.set(clone, noOp)
+                changed = true
+            } else if (depth < 2) {
+                val nested = neutralizeNestedCallbacks(v, classLoader, depth + 1)
+                if (nested != null) {
+                    f.set(clone, nested)
+                    changed = true
+                }
+            }
+        }
+        return if (changed) clone else null
     }
 
     private fun allocateClone(clazz: Class<*>, source: Any): Any {
