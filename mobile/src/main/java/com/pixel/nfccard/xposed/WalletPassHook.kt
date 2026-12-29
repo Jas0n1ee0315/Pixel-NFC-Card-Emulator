@@ -258,7 +258,10 @@ class WalletPassHook : IXposedHookLoadPackage {
                         return
                     }
 
-                    val templateTile = origList.lastOrNull() ?: return
+                    // Prefer a letter-avatar tile (no brand image) if available, otherwise last tile
+                    val templateTile = origList.firstOrNull { tile ->
+                        tile != null && tile.toString().length < 600
+                    } ?: origList.lastOrNull() ?: return
                     if (loggedHomeTileClass.compareAndSet(false, true)) {
                         val fieldDesc = templateTile.javaClass.declaredFields
                             .filterNot { Modifier.isStatic(it.modifiers) }
@@ -363,11 +366,47 @@ class WalletPassHook : IXposedHookLoadPackage {
                 findStringTextConstructor(apkPath, textFields[0].type, classLoader)
                     ?: error("No String subclass for ${textFields[0].type.name}")
             }
-            textFields[0].set(obj, ctor.newInstance(title))
-            if (textFields.size >= 2) {
-                textFields[1].set(obj, ctor.newInstance(subtitle))
+            val titleTextObj = ctor.newInstance(title)
+            val subtitleTextObj = ctor.newInstance(subtitle)
+
+            // Check if a nested main-title wrapper exists (e.g. `d: bevy` in Google Wallet `bevo`,
+            // which holds a `bbov` field for the large bold card title while `c: bbov` is the small eyebrow!)
+            var patchedNestedMainTitle = false
+            if (depth == 0) {
+                val titleIdx = fields.indexOf(textFields[0])
+                val subIdx = if (textFields.size >= 2) fields.indexOf(textFields[1]) else -1
+                for ((idx, f) in fields.withIndex()) {
+                    if (idx <= titleIdx || (subIdx != -1 && idx >= subIdx)) continue
+                    val subVal = f.get(obj) ?: continue
+                    if (f.type.isPrimitive || f.type.isEnum || f.type.isInterface) continue
+                    val innerTextField = subVal.javaClass.declaredFields.firstOrNull { inf ->
+                        !Modifier.isStatic(inf.modifiers) && textFields[0].type.isAssignableFrom(inf.type)
+                    }
+                    if (innerTextField != null) {
+                        val subClone = allocateClone(subVal.javaClass, subVal)
+                        innerTextField.isAccessible = true
+                        innerTextField.set(subClone, titleTextObj)
+                        f.set(obj, subClone)
+                        patchedNestedMainTitle = true
+                        break
+                    }
+                }
             }
-            // Clear any remaining Text fields (e.g. Uniopen points / balance / extra lines)
+
+            if (patchedNestedMainTitle) {
+                // `c` is the small top eyebrow, `d` is the main bold title (patched above), `e` is the subtitle
+                textFields[0].set(obj, ctor.newInstance("NFC 門禁卡"))
+                if (textFields.size >= 2) {
+                    textFields[1].set(obj, subtitleTextObj)
+                }
+            } else {
+                textFields[0].set(obj, titleTextObj)
+                if (textFields.size >= 2) {
+                    textFields[1].set(obj, subtitleTextObj)
+                }
+            }
+
+            // Clear any remaining Text fields (e.g. loyalty points / balance / extra lines)
             for (idx in 2 until textFields.size) {
                 textFields[idx].set(obj, null)
             }
