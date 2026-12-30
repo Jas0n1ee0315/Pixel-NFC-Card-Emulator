@@ -352,71 +352,70 @@ class WalletPassHook : IXposedHookLoadPackage {
                         findStringTextConstructor(apkPath, textBaseClass, cl) ?: return
                     }
 
-                    val injectedItems = cards.mapNotNull { card ->
-                        runCatching {
-                            val isActive = card.id == activeCardId
-                            val uniqueKey = "$INJECTED_HOME_KEY_PREFIX${card.id}"
+                    // Show only ONE tile on the Home Screen representing the currently emulated card
+                    // (or "未模擬" if emulation is currently stopped, so the user can still tap to switch).
+                    val activeCard = cards.firstOrNull { it.id == activeCardId }
+                    val isActive = activeCard != null
+                    val injectedTile = runCatching {
+                        val uniqueKey = "${INJECTED_HOME_KEY_PREFIX}active_${activeCard?.id ?: "none"}"
 
-                            // Build unique ProtobufLite FavoriteIdentifier (bdqi)
-                            val idObj = identifierZeroCtor?.newInstance() ?: allocateBlank(identifierClass)
-                            val idFields = identifierClass.declaredFields
-                                .filterNot { Modifier.isStatic(it.modifiers) }
-                                .onEach { it.isAccessible = true }
-                            val intFields = idFields.filter { it.type == Int::class.javaPrimitiveType }
-                            val objField = idFields.firstOrNull { it.type == Any::class.java }
-                            if (intFields.isNotEmpty()) intFields[0].setInt(idObj, 2)
-                            objField?.set(idObj, uniqueKey)
-                            if (intFields.size >= 2) intFields[1].setInt(idObj, 1)
+                        // Build unique ProtobufLite FavoriteIdentifier (bdqi)
+                        val idObj = identifierZeroCtor?.newInstance() ?: allocateBlank(identifierClass)
+                        val idFields = identifierClass.declaredFields
+                            .filterNot { Modifier.isStatic(it.modifiers) }
+                            .onEach { it.isAccessible = true }
+                        val intFields = idFields.filter { it.type == Int::class.javaPrimitiveType }
+                        val objField = idFields.firstOrNull { it.type == Any::class.java }
+                        if (intFields.isNotEmpty()) intFields[0].setInt(idObj, 2)
+                        objField?.set(idObj, uniqueKey)
+                        if (intFields.size >= 2) intFields[1].setInt(idObj, 1)
 
-                            val titleObj = stringTextCtor.newInstance("門禁卡")
-                            val subtitleObj = stringTextCtor.newInstance(card.name)
+                        val titleObj = stringTextCtor.newInstance("門禁卡")
+                        val subtitleObj = stringTextCtor.newInstance(activeCard?.name ?: "未模擬")
 
-                            val bgColorObj = colorIntCtor.newInstance(0xFFFFFFFF.toInt())
-                            val iconTintArgb = if (isActive) 0xFF00695C.toInt() else 0xFF1A73E8.toInt()
-                            val circleBgArgb = if (isActive) 0xFFE0F2F1.toInt() else 0xFFE8F0FE.toInt()
-                            val nfcIcon = createNativeNfcIcon(
-                                apkPath = apkPath,
-                                iconBaseClass = iconBaseClass,
-                                classLoader = cl,
-                                iconTintArgb = iconTintArgb,
-                                circleBgArgb = circleBgArgb
-                            ) ?: return@mapNotNull null
+                        val bgColorObj = colorIntCtor.newInstance(0xFFFFFFFF.toInt())
+                        val iconTintArgb = if (isActive) 0xFF00695C.toInt() else 0xFF1A73E8.toInt()
+                        val circleBgArgb = if (isActive) 0xFFE0F2F1.toInt() else 0xFFE8F0FE.toInt()
+                        val nfcIcon = createNativeNfcIcon(
+                            apkPath = apkPath,
+                            iconBaseClass = iconBaseClass,
+                            classLoader = cl,
+                            iconTintArgb = iconTintArgb,
+                            circleBgArgb = circleBgArgb
+                        ) ?: return@runCatching null
 
-                            val onClickProxy = Proxy.newProxyInstance(cl, arrayOf(onClickInterface)) { _, _, _ ->
-                                val ctx = topActivityRef?.get() ?: appContext
-                                if (ctx != null) {
-                                    launchAction(ctx, ACTION_QUICK_SWITCH, noAnim = true, targetCardId = card.id)
-                                }
-                                null
+                        val onClickProxy = Proxy.newProxyInstance(cl, arrayOf(onClickInterface)) { _, _, _ ->
+                            val ctx = topActivityRef?.get() ?: appContext
+                            if (ctx != null) {
+                                launchAction(ctx, ACTION_QUICK_SWITCH, noAnim = true)
                             }
+                            null
+                        }
 
-                            val tileState = defaultTileCtor.newInstance(
-                                nfcIcon,           // leadingElement (bfpf)
-                                titleObj,          // title (bbov)
-                                subtitleObj,       // subtitle (bbov)
-                                null,              // sourceAmount (Integer)
-                                null,              // button (bgfk)
-                                null,              // entranceAnimationSpec (bfsf)
-                                bgColorObj,        // backgroundColor (bbnh -> bbnd ColorInt)
-                                1,                 // notificationLevel (int: 1 = normal)
-                                onClickProxy,      // onClick (bxjv)
-                                veMetadataDefault  // veMetadata (blda.a)
-                            )
+                        val tileState = defaultTileCtor.newInstance(
+                            nfcIcon,           // leadingElement (bfpf)
+                            titleObj,          // title (bbov)
+                            subtitleObj,       // subtitle (bbov)
+                            null,              // sourceAmount (Integer)
+                            null,              // button (bgfk)
+                            null,              // entranceAnimationSpec (bfsf)
+                            bgColorObj,        // backgroundColor (bbnh -> bbnd ColorInt)
+                            1,                 // notificationLevel (int: 1 = normal)
+                            onClickProxy,      // onClick (bxjv)
+                            veMetadataDefault  // veMetadata (blda.a)
+                        )
 
-                            tileItemCtor.newInstance(idObj, tileState)
-                        }.onFailure {
-                            XposedBridge.log("PixelNfcWalletHook: Failed building FavoriteTileItem for ${card.name}: ${it.message}")
-                        }.getOrNull()
-                    }
+                        tileItemCtor.newInstance(idObj, tileState)
+                    }.onFailure {
+                        XposedBridge.log("PixelNfcWalletHook: Failed building active FavoriteTileItem: ${it.message}")
+                    }.getOrNull() ?: return
 
-                    if (injectedItems.isEmpty()) return
-
-                    val merged = ArrayList<Any?>(origList.size + injectedItems.size)
-                    merged.addAll(injectedItems)
+                    val merged = ArrayList<Any?>(origList.size + 1)
+                    merged.add(injectedTile)
                     merged.addAll(origList)
                     favoritesListField.set(stateObj, merged)
                     XposedBridge.log(
-                        "PixelNfcWalletHook: Injected ${injectedItems.size} native access card(s) into Home FavoritesGridState (total=${merged.size})"
+                        "PixelNfcWalletHook: Injected active Home card tile (${activeCard?.name ?: "未模擬"}) into FavoritesGridState (total=${merged.size})"
                     )
                 }
             }
