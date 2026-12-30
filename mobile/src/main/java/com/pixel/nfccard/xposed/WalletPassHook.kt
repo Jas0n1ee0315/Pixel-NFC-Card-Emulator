@@ -96,6 +96,14 @@ class WalletPassHook : IXposedHookLoadPackage {
     private var resIdIconCtorCache: Constructor<*>? = null
     @Volatile
     private var colorIntCtorCache: Constructor<*>? = null
+    @Volatile
+    private var favoriteWidgetDelegateRef: WeakReference<Any>? = null
+    @Volatile
+    private var gridStateClassCache: Class<*>? = null
+    @Volatile
+    private var gridStateListFieldCache: Field? = null
+    @Volatile
+    private var gridStateCopyMethodCache: Method? = null
 
     private val prefs by lazy { XSharedPreferences(MODULE_PACKAGE, PREF_FILE) }
 
@@ -125,6 +133,7 @@ class WalletPassHook : IXposedHookLoadPackage {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val act = param.thisObject as? Activity ?: return
                     topActivityRef = WeakReference(act)
+                    refreshHomeFavoritesGrid()
                 }
             }
         )
@@ -293,6 +302,35 @@ class WalletPassHook : IXposedHookLoadPackage {
             .firstOrNull { it.type == Boolean::class.javaPrimitiveType && !Modifier.isStatic(it.modifiers) }
             ?.apply { isAccessible = true }
 
+        gridStateClassCache = gridStateClass
+        gridStateListFieldCache = favoritesListField
+        gridStateCopyMethodCache = gridStateClass.declaredMethods.firstOrNull { m ->
+            Modifier.isStatic(m.modifiers) &&
+                m.returnType == gridStateClass &&
+                m.parameterCount == 2 &&
+                m.parameterTypes[0] == gridStateClass &&
+                List::class.java.isAssignableFrom(m.parameterTypes[1])
+        }?.apply { isAccessible = true }
+
+        // Hook FavoriteWidgetDelegate (`vij`) constructor to hold a weak ref for instant reactive refresh onResume
+        val delegateClass = bridge.findClass {
+            matcher { usingStrings("com/google/android/apps/wallet/home/favoritewidget/FavoriteWidgetDelegate") }
+        }.mapNotNull { runCatching { it.getInstance(cl) }.getOrNull() }
+            .firstOrNull { cls -> cls.declaredConstructors.any { it.parameterCount >= 5 } }
+        if (delegateClass != null) {
+            delegateClass.declaredConstructors.maxByOrNull { it.parameterCount }?.let { ctor ->
+                XposedBridge.hookMethod(
+                    ctor,
+                    object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            param.thisObject?.let { favoriteWidgetDelegateRef = WeakReference(it) }
+                        }
+                    }
+                )
+                XposedBridge.log("PixelNfcWalletHook: Hooked FavoriteWidgetDelegate ${delegateClass.name} for live refresh")
+            }
+        }
+
         val tileItemCtor = tileItemClass.declaredConstructors
             .firstOrNull { it.parameterCount == 2 }
             ?.apply { isAccessible = true } ?: return
@@ -420,6 +458,69 @@ class WalletPassHook : IXposedHookLoadPackage {
                 }
             }
         )
+    }
+
+    private fun refreshHomeFavoritesGrid() {
+        val delegate = favoriteWidgetDelegateRef?.get() ?: return
+        val gridStateClass = gridStateClassCache ?: return
+        val listField = gridStateListFieldCache ?: return
+        val copyMethod = gridStateCopyMethodCache ?: return
+
+        runCatching {
+            val (cards, activeCardId) = loadSyncedCards()
+            val expectedKey = if (cards.isEmpty()) null else {
+                val activeCard = cards.firstOrNull { it.id == activeCardId }
+                "${INJECTED_HOME_KEY_PREFIX}active_${activeCard?.id ?: "none"}"
+            }
+
+            for (f in delegate.javaClass.declaredFields) {
+                if (Modifier.isStatic(f.modifiers)) continue
+                f.isAccessible = true
+                val flow = f.get(delegate) ?: continue
+                // Find the MutableStateFlow field (`bybz`) whose 0-arg getValue() holds a wrapper containing `vgw`
+                val getValMethod = flow.javaClass.methods.firstOrNull { m ->
+                    m.parameterCount == 0 && m.returnType == Any::class.java &&
+                        m.name != "toString" && m.name != "hashCode" && m.name != "clone"
+                } ?: continue
+                val casMethod = flow.javaClass.methods.firstOrNull { m ->
+                    m.parameterCount == 2 &&
+                        m.parameterTypes[0] == Any::class.java &&
+                        m.parameterTypes[1] == Any::class.java &&
+                        m.returnType == Boolean::class.javaPrimitiveType
+                } ?: continue
+
+                val curWrapper = runCatching { getValMethod.invoke(flow) }.getOrNull() ?: continue
+                val innerField = curWrapper.javaClass.declaredFields
+                    .firstOrNull { !Modifier.isStatic(it.modifiers) }
+                    ?.apply { isAccessible = true } ?: continue
+                val curGridState = innerField.get(curWrapper) ?: continue
+                if (!gridStateClass.isInstance(curGridState)) continue
+
+                val curList = (listField.get(curGridState) as? List<*>) ?: continue
+                val curInjected = curList.firstOrNull { it != null && it.toString().contains(INJECTED_HOME_KEY_PREFIX) }
+                // Skip if the active card key already matches what's rendered!
+                if (expectedKey != null && curInjected != null && curInjected.toString().contains(expectedKey)) {
+                    return
+                }
+                if (expectedKey == null && curInjected == null) {
+                    return
+                }
+
+                // Strip previous injected tile(s); calling `vgw.a(curGridState, cleanedList)` constructs a new
+                // `FavoritesGridState`, which automatically triggers our `<init>` hook to prepend the updated active card!
+                val cleanedList = curList.filterNot { it != null && it.toString().contains(INJECTED_HOME_KEY_PREFIX) }
+                val newGridState = copyMethod.invoke(null, curGridState, cleanedList) ?: return
+                val wrapperCtor = curWrapper.javaClass.declaredConstructors
+                    .firstOrNull { it.parameterCount == 1 }
+                    ?.apply { isAccessible = true } ?: return
+                val newWrapper = wrapperCtor.newInstance(newGridState)
+                val updated = casMethod.invoke(flow, curWrapper, newWrapper) as? Boolean ?: false
+                XposedBridge.log("PixelNfcWalletHook: Live-refreshed Home FavoritesGridState (updated=$updated, key=$expectedKey)")
+                return
+            }
+        }.onFailure {
+            XposedBridge.log("PixelNfcWalletHook: refreshHomeFavoritesGrid failed: ${it.message}")
+        }
     }
 
     private fun allocateBlank(clazz: Class<*>): Any {
