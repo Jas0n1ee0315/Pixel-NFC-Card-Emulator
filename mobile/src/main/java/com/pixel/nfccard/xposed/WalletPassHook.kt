@@ -90,6 +90,12 @@ class WalletPassHook : IXposedHookLoadPackage {
     private val drawableIconCtorCache = HashMap<Class<*>, Constructor<*>>()
     @Volatile
     private var iconBaseClassCache: Class<*>? = null
+    @Volatile
+    private var iconInCircleCtorCache: Constructor<*>? = null
+    @Volatile
+    private var resIdIconCtorCache: Constructor<*>? = null
+    @Volatile
+    private var colorIntCtorCache: Constructor<*>? = null
 
     private val prefs by lazy { XSharedPreferences(MODULE_PACKAGE, PREF_FILE) }
 
@@ -192,8 +198,43 @@ class WalletPassHook : IXposedHookLoadPackage {
             val stringTextCtorCache = HashMap<Class<*>, Constructor<*>>()
 
             DexKitBridge.create(apkPath).use { bridge ->
+                // Pre-resolve native Google Wallet icon & color wrappers (version-proof via toString markers)
+                iconInCircleCtorCache = bridge.findClass {
+                    matcher { usingStrings("IconInCircle(icon=") }
+                }.firstOrNull()?.let { runCatching { it.getInstance(cl) }.getOrNull() }
+                    ?.declaredConstructors
+                    ?.firstOrNull {
+                        (it.parameterCount == 6 || it.parameterCount == 7) &&
+                            it.parameterTypes[3] == Boolean::class.javaPrimitiveType
+                    }
+                    ?.apply { isAccessible = true }
+
+                val imageBaseName = iconInCircleCtorCache?.parameterTypes?.getOrNull(0)?.name
+                resIdIconCtorCache = bridge.findClass {
+                    matcher {
+                        usingStrings("ResId(resId=")
+                        if (imageBaseName != null) superClass(imageBaseName)
+                    }
+                }.firstOrNull()?.let { runCatching { it.getInstance(cl) }.getOrNull() }
+                    ?.declaredConstructors
+                    ?.firstOrNull { it.parameterCount == 1 && it.parameterTypes[0] == Int::class.javaPrimitiveType }
+                    ?.apply { isAccessible = true }
+
+                colorIntCtorCache = bridge.findClass {
+                    matcher { usingStrings("ColorInt(colorInt=") }
+                }.firstOrNull()?.let { runCatching { it.getInstance(cl) }.getOrNull() }
+                    ?.declaredConstructors
+                    ?.firstOrNull { it.parameterCount == 1 && it.parameterTypes[0] == Int::class.javaPrimitiveType }
+                    ?.apply { isAccessible = true }
+
+                XposedBridge.log(
+                    "PixelNfcWalletHook: Icon wrappers resId=${resIdIconCtorCache?.declaringClass?.name}, " +
+                        "color=${colorIntCtorCache?.declaringClass?.name}, " +
+                        "iconInCircle=${iconInCircleCtorCache?.declaringClass?.name}(${iconInCircleCtorCache?.parameterCount} args)"
+                )
+
                 installAddToWalletHook(app, bridge, cl, apkPath, stringTextCtorCache)
-                installRealHomePinnedGridHook(bridge, cl, apkPath, stringTextCtorCache)
+                installHomeFavoritesGridHook(bridge, cl, apkPath, stringTextCtorCache)
                 installHomePassTilesHook(app, bridge, cl, apkPath, stringTextCtorCache)
             }
         }.onFailure {
@@ -203,165 +244,191 @@ class WalletPassHook : IXposedHookLoadPackage {
     }
 
     /**
-     * Hooks Google Wallet's Home Screen 2-column pinned pass grid ViewModel (e.g. `Luhv;.e() -> List<Luhx>`),
-     * discovered dynamically via its unique signature: a ViewModel class containing drag-reorder
-     * `(int, int) -> void`, `() -> List`, and `(List) -> void`.
-     * Prepends our synced access cards directly onto the main Home Screen 2-column grid!
+     * Hooks Google Wallet's Home Screen 2-column Favorites Staggered Grid (`FavoritesGridState`),
+     * discovered dynamically via its Kotlin `toString()` markers:
+     *   - `FavoritesGridState(favorites=` (e.g. `Lvgw;`)
+     *   - `FavoriteTileItem(identifier=`  (e.g. `Lvep;`)
+     *   - `Default(leadingElement=`       (e.g. `Lbfux;`)
+     *   - `ColorInt(colorInt=`            (e.g. `Lbbnd;`)
+     *
+     * Constructs a 100% native `Default` favorite tile with Google Wallet's built-in contactless
+     * NFC icon (`gs_contactless_vd_theme_24`), Material 3 tile color, card name/UID, and an
+     * `onClick` callback launching `QuickSwitchActivity` — zero borrowed loyalty logos or callbacks!
      */
-    private fun installRealHomePinnedGridHook(
+    private fun installHomeFavoritesGridHook(
         bridge: DexKitBridge,
         cl: ClassLoader,
         apkPath: String,
         stringTextCtorCache: MutableMap<Class<*>, Constructor<*>>
     ) {
-        val candidateClasses = bridge.findClass {
-            matcher {
-                methods {
-                    add {
-                        returnType("void")
-                        paramTypes("int", "int")
-                    }
-                    add {
-                        returnType(List::class.java.name)
-                        paramCount(0)
-                    }
-                    add {
-                        returnType("void")
-                        paramTypes(List::class.java.name)
-                    }
-                }
-            }
-        }
+        val gridStateClass = bridge.findClass {
+            matcher { usingStrings("FavoritesGridState(favorites=") }
+        }.firstOrNull()?.let { runCatching { it.getInstance(cl) }.getOrNull() }
 
-        var homeGridVmClass: Class<*>? = null
-        for (cData in candidateClasses) {
-            val cls = runCatching { cData.getInstance(cl) }.getOrNull() ?: continue
-            if (View::class.java.isAssignableFrom(cls)) continue
-            if (cls.name.startsWith("android.") || cls.name.startsWith("androidx.") || cls.name.startsWith("com.google.android.flexbox")) {
-                continue
-            }
-            val hasBoxedIntSetter = cls.declaredMethods.any {
-                !Modifier.isStatic(it.modifiers) &&
-                    it.returnType == Void.TYPE &&
-                    it.parameterCount == 1 &&
-                    it.parameterTypes[0] == java.lang.Integer::class.java
-            }
-            if (!hasBoxedIntSetter) continue
-            homeGridVmClass = cls
-            break
-        }
+        val tileItemClass = bridge.findClass {
+            matcher { usingStrings("FavoriteTileItem(identifier=") }
+        }.firstOrNull()?.let { runCatching { it.getInstance(cl) }.getOrNull() }
 
-        if (homeGridVmClass == null) {
-            XposedBridge.log("PixelNfcWalletHook: Could not locate Home 2-column pinned grid ViewModel")
+        val defaultTileClass = bridge.findClass {
+            matcher { usingStrings("Default(leadingElement=") }
+        }.firstOrNull()?.let { runCatching { it.getInstance(cl) }.getOrNull() }
+
+        val colorIntClass = bridge.findClass {
+            matcher { usingStrings("ColorInt(colorInt=") }
+        }.firstOrNull()?.let { runCatching { it.getInstance(cl) }.getOrNull() }
+
+        if (gridStateClass == null || tileItemClass == null || defaultTileClass == null || colorIntClass == null) {
+            XposedBridge.log(
+                "PixelNfcWalletHook: Could not locate Home FavoritesGrid classes: " +
+                    "grid=${gridStateClass?.name}, item=${tileItemClass?.name}, default=${defaultTileClass?.name}, color=${colorIntClass?.name}"
+            )
             return
         }
 
-        fun injectIntoGridList(origList: List<*>): List<Any?>? {
-            if (origList.isEmpty()) return null
-            if (origList.any { it != null && it.toString().contains(INJECTED_HOME_KEY_PREFIX) }) return null
-            val (cards, activeCardId) = loadSyncedCards()
-            if (cards.isEmpty()) return null
+        val gridCtor = gridStateClass.declaredConstructors.maxByOrNull { it.parameterCount } ?: return
+        val favoritesListField = gridStateClass.declaredFields
+            .firstOrNull { List::class.java.isAssignableFrom(it.type) && !Modifier.isStatic(it.modifiers) }
+            ?.apply { isAccessible = true } ?: return
+        val isLoadingField = gridStateClass.declaredFields
+            .firstOrNull { it.type == Boolean::class.javaPrimitiveType && !Modifier.isStatic(it.modifiers) }
+            ?.apply { isAccessible = true }
 
-            val templateWrapper = origList.lastOrNull() ?: return null
-            if (loggedGridTileClass.compareAndSet(false, true)) {
-                val fieldDesc = templateWrapper.javaClass.declaredFields
-                    .filterNot { Modifier.isStatic(it.modifiers) }
-                    .joinToString(", ") { "${it.name}:${it.type.simpleName}" }
-                XposedBridge.log(
-                    "PixelNfcWalletHook: HomeGrid item class=${templateWrapper.javaClass.name} fields=[$fieldDesc]"
-                )
+        val tileItemCtor = tileItemClass.declaredConstructors
+            .firstOrNull { it.parameterCount == 2 }
+            ?.apply { isAccessible = true } ?: return
+        val identifierClass = tileItemCtor.parameterTypes[0]
+        val identifierZeroCtor = runCatching {
+            identifierClass.getDeclaredConstructor().apply { isAccessible = true }
+        }.getOrNull()
+
+        // Default tile primary constructor (10 args):
+        // (bfpf leadingElement, bbov title, bbov subtitle, Integer sourceAmount, bgfk button,
+        //  bfsf entranceAnimationSpec, bbnh backgroundColor, int notificationLevel, bxjv onClick, blda veMetadata)
+        val defaultTileCtor = defaultTileClass.declaredConstructors
+            .filter { it.parameterCount == 10 && !it.isSynthetic }
+            .firstOrNull { c ->
+                c.parameterTypes[3] == java.lang.Integer::class.java &&
+                    c.parameterTypes[7] == Int::class.javaPrimitiveType &&
+                    c.parameterTypes[8].isInterface
+            }?.apply { isAccessible = true }
+            ?: defaultTileClass.declaredConstructors.maxByOrNull { it.parameterCount }?.apply { isAccessible = true }
+            ?: return
+
+        val colorIntCtor = colorIntClass.declaredConstructors
+            .firstOrNull { it.parameterCount == 1 && it.parameterTypes[0] == Int::class.javaPrimitiveType }
+            ?.apply { isAccessible = true } ?: return
+
+        val pTypes = defaultTileCtor.parameterTypes
+        val iconBaseClass = pTypes[0]
+        val textBaseClass = pTypes[1]
+        val onClickInterface = pTypes[8]
+        val veMetadataClass = pTypes[9]
+        val veMetadataDefault = veMetadataClass.declaredFields
+            .firstOrNull { Modifier.isStatic(it.modifiers) && veMetadataClass.isAssignableFrom(it.type) }
+            ?.apply { isAccessible = true }
+            ?.get(null)
+
+        XposedBridge.log(
+            "PixelNfcWalletHook: Hooked Home FavoritesGridState ${gridStateClass.name}.<init>(${gridCtor.parameterCount} args) " +
+                "[item=${tileItemClass.name}, tile=${defaultTileClass.name}, color=${colorIntClass.name}]"
+        )
+
+        XposedBridge.hookMethod(
+            gridCtor,
+            object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    if (!isHookEnabled()) return
+                    val stateObj = param.thisObject ?: return
+                    val origList = (favoritesListField.get(stateObj) as? List<*>) ?: return
+                    val isLoading = runCatching { isLoadingField?.getBoolean(stateObj) ?: false }.getOrDefault(false)
+                    if (isLoading && origList.isEmpty()) return
+
+                    if (origList.any { it != null && it.toString().contains(INJECTED_HOME_KEY_PREFIX) }) return
+
+                    val (cards, activeCardId) = loadSyncedCards()
+                    if (cards.isEmpty()) return
+
+                    val stringTextCtor = stringTextCtorCache.getOrPut(textBaseClass) {
+                        findStringTextConstructor(apkPath, textBaseClass, cl) ?: return
+                    }
+
+                    val injectedItems = cards.mapNotNull { card ->
+                        runCatching {
+                            val isActive = card.id == activeCardId
+                            val uniqueKey = "$INJECTED_HOME_KEY_PREFIX${card.id}"
+
+                            // Build unique ProtobufLite FavoriteIdentifier (bdqi)
+                            val idObj = identifierZeroCtor?.newInstance() ?: allocateBlank(identifierClass)
+                            val idFields = identifierClass.declaredFields
+                                .filterNot { Modifier.isStatic(it.modifiers) }
+                                .onEach { it.isAccessible = true }
+                            val intFields = idFields.filter { it.type == Int::class.javaPrimitiveType }
+                            val objField = idFields.firstOrNull { it.type == Any::class.java }
+                            if (intFields.isNotEmpty()) intFields[0].setInt(idObj, 2)
+                            objField?.set(idObj, uniqueKey)
+                            if (intFields.size >= 2) intFields[1].setInt(idObj, 1)
+
+                            val titleObj = stringTextCtor.newInstance("門禁卡")
+                            val subtitleObj = stringTextCtor.newInstance(card.name)
+
+                            val bgColorObj = colorIntCtor.newInstance(0xFFFFFFFF.toInt())
+                            val iconTintArgb = if (isActive) 0xFF00695C.toInt() else 0xFF1A73E8.toInt()
+                            val circleBgArgb = if (isActive) 0xFFE0F2F1.toInt() else 0xFFE8F0FE.toInt()
+                            val nfcIcon = createNativeNfcIcon(
+                                apkPath = apkPath,
+                                iconBaseClass = iconBaseClass,
+                                classLoader = cl,
+                                iconTintArgb = iconTintArgb,
+                                circleBgArgb = circleBgArgb
+                            ) ?: return@mapNotNull null
+
+                            val onClickProxy = Proxy.newProxyInstance(cl, arrayOf(onClickInterface)) { _, _, _ ->
+                                val ctx = topActivityRef?.get() ?: appContext
+                                if (ctx != null) {
+                                    launchAction(ctx, ACTION_QUICK_SWITCH, noAnim = true, targetCardId = card.id)
+                                }
+                                null
+                            }
+
+                            val tileState = defaultTileCtor.newInstance(
+                                nfcIcon,           // leadingElement (bfpf)
+                                titleObj,          // title (bbov)
+                                subtitleObj,       // subtitle (bbov)
+                                null,              // sourceAmount (Integer)
+                                null,              // button (bgfk)
+                                null,              // entranceAnimationSpec (bfsf)
+                                bgColorObj,        // backgroundColor (bbnh -> bbnd ColorInt)
+                                1,                 // notificationLevel (int: 1 = normal)
+                                onClickProxy,      // onClick (bxjv)
+                                veMetadataDefault  // veMetadata (blda.a)
+                            )
+
+                            tileItemCtor.newInstance(idObj, tileState)
+                        }.onFailure {
+                            XposedBridge.log("PixelNfcWalletHook: Failed building FavoriteTileItem for ${card.name}: ${it.message}")
+                        }.getOrNull()
+                    }
+
+                    if (injectedItems.isEmpty()) return
+
+                    val merged = ArrayList<Any?>(origList.size + injectedItems.size)
+                    merged.addAll(injectedItems)
+                    merged.addAll(origList)
+                    favoritesListField.set(stateObj, merged)
+                    XposedBridge.log(
+                        "PixelNfcWalletHook: Injected ${injectedItems.size} native access card(s) into Home FavoritesGridState (total=${merged.size})"
+                    )
+                }
             }
+        )
+    }
 
-            val injected = cards.mapNotNull { card ->
-                cloneHomePassTile(
-                    templateTile = templateWrapper,
-                    card = card,
-                    isActive = card.id == activeCardId,
-                    classLoader = cl,
-                    apkPath = apkPath,
-                    stringTextCtorCache = stringTextCtorCache
-                )
-            }
-            if (injected.isEmpty()) return null
-            val merged = ArrayList<Any?>(origList.size + injected.size)
-            merged.addAll(injected)
-            merged.addAll(origList)
-            XposedBridge.log("PixelNfcWalletHook: Injected ${injected.size} access card(s) into Home 2-column grid (total=${merged.size})")
-            return merged
-        }
-
-        // Hook 1: j(List) -> void (updates the pinned grid list)
-        val listSetter = homeGridVmClass.declaredMethods.firstOrNull {
-            !Modifier.isStatic(it.modifiers) &&
-                it.returnType == Void.TYPE &&
-                it.parameterCount == 1 &&
-                List::class.java.isAssignableFrom(it.parameterTypes[0])
-        }
-        if (listSetter != null) {
-            XposedBridge.log("PixelNfcWalletHook: Hooked Home grid setter ${homeGridVmClass.name}.${listSetter.name}(List)")
-            XposedBridge.hookMethod(
-                listSetter,
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        if (!isHookEnabled()) return
-                        val origList = param.args.getOrNull(0) as? List<*> ?: return
-                        val merged = injectIntoGridList(origList) ?: return
-                        param.args[0] = merged
-                    }
-                }
-            )
-        }
-
-        // Hook 2: e() -> List
-        val listGetter = homeGridVmClass.declaredMethods.firstOrNull {
-            !Modifier.isStatic(it.modifiers) &&
-                it.parameterCount == 0 &&
-                List::class.java.isAssignableFrom(it.returnType)
-        }
-        if (listGetter != null) {
-            XposedBridge.log("PixelNfcWalletHook: Hooked Home grid getter ${homeGridVmClass.name}.${listGetter.name}() -> List")
-            XposedBridge.hookMethod(
-                listGetter,
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        if (!isHookEnabled()) return
-                        val origList = param.result as? List<*> ?: return
-                        val merged = injectIntoGridList(origList) ?: return
-                        param.result = merged
-                    }
-                }
-            )
-        }
-
-        // Hook 3: b() -> Luhi; (Home grid UI state object containing List field(s))
-        val stateGetter = homeGridVmClass.declaredMethods.firstOrNull { m ->
-            !Modifier.isStatic(m.modifiers) &&
-                m.parameterCount == 0 &&
-                !m.returnType.isPrimitive &&
-                !List::class.java.isAssignableFrom(m.returnType) &&
-                m.returnType.declaredFields.any { List::class.java.isAssignableFrom(it.type) && !Modifier.isStatic(it.modifiers) }
-        }
-        if (stateGetter != null) {
-            val stateListFields = stateGetter.returnType.declaredFields
-                .filter { List::class.java.isAssignableFrom(it.type) && !Modifier.isStatic(it.modifiers) }
-                .onEach { it.isAccessible = true }
-            XposedBridge.log("PixelNfcWalletHook: Hooked Home grid state ${homeGridVmClass.name}.${stateGetter.name}() -> ${stateGetter.returnType.name}")
-            XposedBridge.hookMethod(
-                stateGetter,
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        if (!isHookEnabled()) return
-                        val stateObj = param.result ?: return
-                        for (f in stateListFields) {
-                            val origList = runCatching { f.get(stateObj) as? List<*> }.getOrNull() ?: continue
-                            val merged = injectIntoGridList(origList) ?: continue
-                            f.set(stateObj, merged)
-                            break
-                        }
-                    }
-                }
-            )
-        }
+    private fun allocateBlank(clazz: Class<*>): Any {
+        val unsafeClass = Class.forName("sun.misc.Unsafe")
+        val unsafeField = unsafeClass.getDeclaredField("theUnsafe").apply { isAccessible = true }
+        val unsafe = unsafeField.get(null)
+        val alloc = unsafeClass.getMethod("allocateInstance", Class::class.java)
+        return alloc.invoke(unsafe, clazz)!!
     }
 
     /**
@@ -894,16 +961,49 @@ class WalletPassHook : IXposedHookLoadPackage {
     }
 
     /**
-     * Dynamically finds Google Wallet's `@DrawableRes`-backed Icon subclass (e.g. `Lbfpe;(<init>(int))`
-     * extending `Lbfpf;`) via DexKit and instantiates it with Google Wallet's built-in contactless NFC icon.
+     * Instantiates Google Wallet's native contactless NFC vector icon (`gs_contactless_vd_theme_24`):
+     * - For `bfpf` leading elements (Home 2-column grid & All-Passes list): constructs
+     *   `IconInCircle(ResId(nfcResId), ColorInt(iconTintArgb), ColorInt(WHITE), false, 1, 0)`
+     * - For `bbnz` image icons (Add-to-Wallet list): constructs `ResId(nfcResId)` directly.
      */
     private fun createNativeNfcIcon(
         apkPath: String,
         iconBaseClass: Class<*>,
-        classLoader: ClassLoader
+        classLoader: ClassLoader,
+        iconTintArgb: Int = 0xFF1A73E8.toInt(),
+        circleBgArgb: Int = 0xFFE8F0FE.toInt()
     ): Any? {
         val resId = nfcDrawableResId
         if (resId == 0) return null
+
+        val resIdCtor = resIdIconCtorCache
+        val colorCtor = colorIntCtorCache
+        val circleCtor = iconInCircleCtorCache
+
+        // 1. Direct ResId (bbnw extends bbnz)
+        if (resIdCtor != null && iconBaseClass.isAssignableFrom(resIdCtor.declaringClass)) {
+            return runCatching { resIdCtor.newInstance(resId) }.getOrNull()
+        }
+
+        // 2. IconInCircle (bfpb extends bfpf) — soft Material circle with crisp NFC contactless waves!
+        if (circleCtor != null && resIdCtor != null && colorCtor != null &&
+            iconBaseClass.isAssignableFrom(circleCtor.declaringClass)
+        ) {
+            return runCatching {
+                val resIcon = resIdCtor.newInstance(resId)
+                val tint = colorCtor.newInstance(iconTintArgb)
+                val circleBg = colorCtor.newInstance(circleBgArgb)
+                if (circleCtor.parameterCount == 7) {
+                    circleCtor.newInstance(resIcon, tint, circleBg, false, 1, 0, null)
+                } else {
+                    circleCtor.newInstance(resIcon, tint, circleBg, false, 1, 0)
+                }
+            }.onFailure {
+                XposedBridge.log("PixelNfcWalletHook: IconInCircle ctor failed: ${it.message}")
+            }.getOrNull()
+        }
+
+        // 3. Fallback: 1-int constructor matching `ResId(resId=`
         val ctor = drawableIconCtorCache.getOrPut(iconBaseClass) {
             findDrawableIconConstructor(apkPath, iconBaseClass, classLoader) ?: return null
         }
