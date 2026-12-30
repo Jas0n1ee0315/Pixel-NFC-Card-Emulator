@@ -137,56 +137,6 @@ class WalletPassHook : IXposedHookLoadPackage {
                 }
             }
         )
-
-        // Fallback home-screen tap interceptor for manually created passes matching trigger keywords
-        XposedHelpers.findAndHookMethod(
-            Activity::class.java,
-            "dispatchTouchEvent",
-            MotionEvent::class.java,
-            object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    val activity = param.thisObject as? Activity ?: return
-                    val event = param.args[0] as? MotionEvent ?: return
-
-                    when (event.actionMasked) {
-                        MotionEvent.ACTION_DOWN -> {
-                            downX = event.rawX
-                            downY = event.rawY
-                            downTime = SystemClock.uptimeMillis()
-                        }
-
-                        MotionEvent.ACTION_UP -> {
-                            val now = SystemClock.uptimeMillis()
-                            if (now - lastTriggerTime < 800L) return
-                            if (now - downTime > 500L) return
-
-                            val slop = ViewConfiguration.get(activity).scaledTouchSlop * 1.5f
-                            val dist = hypot((event.rawX - downX).toDouble(), (event.rawY - downY).toDouble())
-                            if (dist > slop) return
-
-                            val keywords = loadKeywords()
-                            if (keywords.isEmpty()) return
-
-                            val decorView = activity.window?.decorView ?: return
-                            val hitX = event.rawX.toInt()
-                            val hitY = event.rawY.toInt()
-                            val maxCardHeight = (decorView.height * 0.55f).toInt().coerceAtLeast(300)
-
-                            if (isMatchingCardAt(decorView, hitX, hitY, maxCardHeight, keywords)) {
-                                lastTriggerTime = now
-                                XposedBridge.log("PixelNfcWalletHook: Intercepted pass tap at ($hitX, $hitY)")
-
-                                val cancel = MotionEvent.obtain(event)
-                                cancel.action = MotionEvent.ACTION_CANCEL
-                                param.args[0] = cancel
-
-                                launchAction(activity, ACTION_QUICK_SWITCH, noAnim = true)
-                            }
-                        }
-                    }
-                }
-            }
-        )
     }
 
     private fun installDexKitHooks(app: Application, lpparam: XC_LoadPackage.LoadPackageParam) {
@@ -422,12 +372,11 @@ class WalletPassHook : IXposedHookLoadPackage {
                             circleBgArgb = circleBgArgb
                         ) ?: return@runCatching null
 
-                        val onClickProxy = Proxy.newProxyInstance(cl, arrayOf(onClickInterface)) { _, _, _ ->
+                        val onClickProxy = createSafeCallbackProxy(cl, onClickInterface) {
                             val ctx = topActivityRef?.get() ?: appContext
                             if (ctx != null) {
                                 launchAction(ctx, ACTION_QUICK_SWITCH, noAnim = true)
                             }
-                            null
                         }
 
                         val tileState = defaultTileCtor.newInstance(
@@ -537,6 +486,30 @@ class WalletPassHook : IXposedHookLoadPackage {
             val value = objField.get(idObj) as? String ?: return null
             value.takeIf { it.startsWith(INJECTED_HOME_KEY_PREFIX) }
         }.getOrNull()
+    }
+
+    /**
+     * Creates a Java dynamic [Proxy] for an obfuscated Kotlin functional interface (`bxjv`, etc.)
+     * that properly implements `Object.equals`, `Object.hashCode`, and `Object.toString` so
+     * Compose / `StateFlow.distinctUntilChanged()` comparisons never throw `NullPointerException`
+     * or accidentally fire the click action during `equals()`!
+     */
+    private fun createSafeCallbackProxy(
+        classLoader: ClassLoader,
+        iface: Class<*>,
+        onInvoke: () -> Unit
+    ): Any {
+        return Proxy.newProxyInstance(classLoader, arrayOf(iface)) { proxy, method, args ->
+            when (method.name) {
+                "equals" -> proxy === args?.getOrNull(0)
+                "hashCode" -> System.identityHashCode(proxy)
+                "toString" -> "PixelNfcCallback@${Integer.toHexString(System.identityHashCode(proxy))}"
+                else -> {
+                    onInvoke()
+                    null
+                }
+            }
+        }
     }
 
     private fun allocateBlank(clazz: Class<*>): Any {
@@ -800,12 +773,11 @@ class WalletPassHook : IXposedHookLoadPackage {
                 f.type.methods.count { it.parameterCount == 0 && !Modifier.isStatic(it.modifiers) } == 1
         }
         if (onClickField != null) {
-            val proxy = Proxy.newProxyInstance(classLoader, arrayOf(onClickField.type)) { _, _, _ ->
+            val proxy = createSafeCallbackProxy(classLoader, onClickField.type) {
                 val ctx = topActivityRef?.get() ?: appContext
                 if (ctx != null) {
                     launchAction(ctx, ACTION_QUICK_SWITCH, noAnim = true, targetCardId = cardId)
                 }
-                null
             }
             onClickField.set(obj, proxy)
         }
@@ -1006,12 +978,11 @@ class WalletPassHook : IXposedHookLoadPackage {
             if (textFields.size >= 3) textFields[2].set(newRow, null)
 
             if (onClickField != null) {
-                val proxy = Proxy.newProxyInstance(classLoader, arrayOf(onClickField.type)) { _, _, _ ->
+                val proxy = createSafeCallbackProxy(classLoader, onClickField.type) {
                     val ctx = topActivityRef?.get() ?: appContext
                     if (ctx != null) {
                         launchAction(ctx, ACTION_WALLET_ADD_CARD, noAnim = false)
                     }
-                    null
                 }
                 onClickField.set(newRow, proxy)
             }
@@ -1042,7 +1013,7 @@ class WalletPassHook : IXposedHookLoadPackage {
             val isCallbackInterface = f.type.isInterface &&
                 f.type.methods.count { !Modifier.isStatic(it.modifiers) && it.parameterCount <= 1 } == 1
             if (isCallbackInterface) {
-                val noOp = Proxy.newProxyInstance(classLoader, arrayOf(f.type)) { _, _, _ -> null }
+                val noOp = createSafeCallbackProxy(classLoader, f.type) {}
                 f.set(clone, noOp)
                 changed = true
             } else if (depth < 2) {
