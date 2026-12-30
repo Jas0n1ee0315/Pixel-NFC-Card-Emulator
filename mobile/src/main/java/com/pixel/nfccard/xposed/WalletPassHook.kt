@@ -381,7 +381,7 @@ class WalletPassHook : IXposedHookLoadPackage {
                     val isLoading = runCatching { isLoadingField?.getBoolean(stateObj) ?: false }.getOrDefault(false)
                     if (isLoading && origList.isEmpty()) return
 
-                    if (origList.any { it != null && it.toString().contains(INJECTED_HOME_KEY_PREFIX) }) return
+                    if (origList.any { extractInjectedFavoriteKey(it) != null }) return
 
                     val (cards, activeCardId) = loadSyncedCards()
                     if (cards.isEmpty()) return
@@ -497,18 +497,15 @@ class WalletPassHook : IXposedHookLoadPackage {
                 if (!gridStateClass.isInstance(curGridState)) continue
 
                 val curList = (listField.get(curGridState) as? List<*>) ?: continue
-                val curInjected = curList.firstOrNull { it != null && it.toString().contains(INJECTED_HOME_KEY_PREFIX) }
+                val curInjectedKey = curList.firstNotNullOfOrNull { extractInjectedFavoriteKey(it) }
                 // Skip if the active card key already matches what's rendered!
-                if (expectedKey != null && curInjected != null && curInjected.toString().contains(expectedKey)) {
-                    return
-                }
-                if (expectedKey == null && curInjected == null) {
+                if (curInjectedKey == expectedKey) {
                     return
                 }
 
                 // Strip previous injected tile(s); calling `vgw.a(curGridState, cleanedList)` constructs a new
                 // `FavoritesGridState`, which automatically triggers our `<init>` hook to prepend the updated active card!
-                val cleanedList = curList.filterNot { it != null && it.toString().contains(INJECTED_HOME_KEY_PREFIX) }
+                val cleanedList = curList.filter { extractInjectedFavoriteKey(it) == null }
                 val newGridState = copyMethod.invoke(null, curGridState, cleanedList) ?: return
                 val wrapperCtor = curWrapper.javaClass.declaredConstructors
                     .firstOrNull { it.parameterCount == 1 }
@@ -521,6 +518,25 @@ class WalletPassHook : IXposedHookLoadPackage {
         }.onFailure {
             XposedBridge.log("PixelNfcWalletHook: refreshHomeFavoritesGrid failed: ${it.message}")
         }
+    }
+
+    /**
+     * Reads `FavoriteTileItem.identifier.c` (`bdqi`'s oneof `Object` field) directly instead of
+     * relying on ProtobufLite's `toString()` (which omits field values in R8 builds).
+     */
+    private fun extractInjectedFavoriteKey(tileItem: Any?): String? {
+        if (tileItem == null) return null
+        return runCatching {
+            val idField = tileItem.javaClass.declaredFields
+                .firstOrNull { !Modifier.isStatic(it.modifiers) }
+                ?.apply { isAccessible = true } ?: return null
+            val idObj = idField.get(tileItem) ?: return null
+            val objField = idObj.javaClass.declaredFields
+                .firstOrNull { !Modifier.isStatic(it.modifiers) && it.type == Any::class.java }
+                ?.apply { isAccessible = true } ?: return null
+            val value = objField.get(idObj) as? String ?: return null
+            value.takeIf { it.startsWith(INJECTED_HOME_KEY_PREFIX) }
+        }.getOrNull()
     }
 
     private fun allocateBlank(clazz: Class<*>): Any {
